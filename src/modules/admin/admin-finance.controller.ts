@@ -13,7 +13,7 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Request } from 'express';
 import { Roles } from '../../shared/decorators/roles.decorator';
-import { CampayCircuitBreakerService } from '../../infra/campay/campay-circuit-breaker.service';
+import { StripeCircuitBreakerService } from '../../infra/stripe/stripe-circuit-breaker.service';
 import { FinanceService } from '../finance/finance.service';
 import { PayoutEscalationService } from '../finance/payout-escalation.service';
 import { AdminAuditInterceptor } from './admin-audit.interceptor';
@@ -34,7 +34,7 @@ export class AdminFinanceController {
   constructor(
     private readonly finance: FinanceService,
     private readonly escalation: PayoutEscalationService,
-    private readonly campayBreaker: CampayCircuitBreakerService,
+    private readonly stripeBreaker: StripeCircuitBreakerService,
   ) {}
 
   @Roles(...ADMIN_WRITE_ROLES)
@@ -92,7 +92,7 @@ export class AdminFinanceController {
   @ApiOperation({
     summary: 'Refund worklist — orders in PaymentStatus.REFUND_PENDING, oldest first',
     description:
-      'Manual ops worklist until Story 3.8 (Campay refund API) wires the ' +
+      'Manual ops worklist until Story 3.8 (Stripe refund API) wires the ' +
       'automated refund flow. Surfaces order code, vendor name, total, and ' +
       'days since the refund was queued.',
   })
@@ -121,7 +121,7 @@ export class AdminFinanceController {
     description:
       'Reads live balance, applies the same negative-balance + minimum-amount ' +
       'guards as the weekly cron, creates a VendorPayout (status PENDING) with ' +
-      'paired VENDOR_PAYABLE / CAMPAY_FLOAT ledger entries. Refuses if balance ' +
+      'paired VENDOR_PAYABLE / STRIPE_BALANCE ledger entries. Refuses if balance ' +
       'changed below MIN_CASHOUT_XAF since request, or open dispute appeared.',
   })
   approveCashoutRequest(@Param('requestId', ParseUUIDPipe) requestId: string, @Req() req: Request) {
@@ -146,17 +146,17 @@ export class AdminFinanceController {
   // ── Escalation (#85) ────────────────────────────────────────────────
 
   @Roles(...ADMIN_WRITE_ROLES)
-  @Get('finance/campay-circuit')
+  @Get('finance/stripe-circuit')
   @ApiOperation({
-    summary: 'Campay circuit breaker state (#92) — CLOSED / OPEN / HALF_OPEN',
+    summary: 'Stripe circuit breaker state (#92) — CLOSED / OPEN / HALF_OPEN',
     description:
       'Exposes the breaker state for the admin financial dashboard. When OPEN, ' +
-      'every CampayService outbound call (collect, transfer, refund, balance) ' +
-      'fails fast with code campay_circuit_open until the cool-down elapses. ' +
+      'every StripeService outbound call (collect, transfer, refund, balance) ' +
+      'fails fast with code stripe_circuit_open until the cool-down elapses. ' +
       'Useful when investigating a wave of FAILED payouts.',
   })
-  getCampayCircuitState() {
-    return this.campayBreaker.getState();
+  getStripeCircuitState() {
+    return this.stripeBreaker.getState();
   }
 
   @Roles(...ADMIN_WRITE_ROLES)
@@ -165,7 +165,7 @@ export class AdminFinanceController {
     summary: 'List failed / stuck payouts + refunds needing admin attention',
     description:
       'Returns VendorPayout / RiderPayout in FAILED status or stuck IN_FLIGHT ' +
-      'past the 30-min threshold, plus Orders in REFUND_PENDING with refundCampayRef ' +
+      'past the 30-min threshold, plus Orders in REFUND_PENDING with refundStripeRef ' +
       'set but no refundedAt after the same threshold. Sorted oldest first. ' +
       'Per ADR-0005 §S3 / #85.',
   })
@@ -195,9 +195,9 @@ export class AdminFinanceController {
   @Post('finance/vendor-payouts/:payoutId/manual-mark-paid')
   @HttpCode(200)
   @ApiOperation({
-    summary: 'Manually mark a vendor payout PAID after firing it via the Campay UI',
+    summary: 'Manually mark a vendor payout PAID after firing it via the Stripe Dashboard',
     description:
-      'Captures the Campay reference admin used in the manual fire so the audit ' +
+      'Captures the Stripe reference admin used in the manual fire so the audit ' +
       'trail stays connected. Sets status=PAID, paidAt=now. Refuses if the row is ' +
       'already PAID or CANCELLED.',
   })
@@ -207,19 +207,29 @@ export class AdminFinanceController {
     @Req() req: Request,
   ) {
     const admin = req.user as { id: string };
-    return this.finance.manualMarkVendorPayoutPaid(payoutId, dto.campayRef, admin.id, dto.note);
+    return this.finance.manualMarkVendorPayoutPaid(
+      payoutId,
+      dto.stripeTransferId,
+      admin.id,
+      dto.note,
+    );
   }
 
   @Roles(...ADMIN_WRITE_ROLES)
   @Post('finance/rider-payouts/:payoutId/manual-mark-paid')
   @HttpCode(200)
-  @ApiOperation({ summary: 'Manually mark a rider payout PAID after manual Campay fire' })
+  @ApiOperation({ summary: 'Manually mark a rider payout PAID after manual Stripe fire' })
   manualMarkRiderPayoutPaid(
     @Param('payoutId', ParseUUIDPipe) payoutId: string,
     @Body() dto: ManualMarkPaidDto,
     @Req() req: Request,
   ) {
     const admin = req.user as { id: string };
-    return this.finance.manualMarkRiderPayoutPaid(payoutId, dto.campayRef, admin.id, dto.note);
+    return this.finance.manualMarkRiderPayoutPaid(
+      payoutId,
+      dto.stripeTransferId,
+      admin.id,
+      dto.note,
+    );
   }
 }

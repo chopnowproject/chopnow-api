@@ -3,7 +3,7 @@ import { ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { Res } from '@nestjs/common';
 
-import { CampayCircuitBreakerService } from '../infra/campay/campay-circuit-breaker.service';
+import { StripeCircuitBreakerService } from '../infra/stripe/stripe-circuit-breaker.service';
 import { PrismaService } from '../infra/prisma/prisma.service';
 import { RedisService } from '../infra/redis/redis.service';
 import { Public } from '../shared/decorators/public.decorator';
@@ -22,8 +22,8 @@ import { Public } from '../shared/decorators/public.decorator';
  *     drops the instance out of rotation rather than serving 500s
  *     to users.
  *
- *   - Soft dependency check: Campay circuit breaker state. We report
- *     it for visibility but DO NOT 503 on it — a Campay outage is a
+ *   - Soft dependency check: Stripe circuit breaker state. We report
+ *     it for visibility but DO NOT 503 on it — a Stripe outage is a
  *     business-degradation, not an API failure (orders are still
  *     creatable; payment flow surfaces a structured error instead).
  */
@@ -33,7 +33,7 @@ export class HealthController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly redis: RedisService,
-    private readonly campayBreaker: CampayCircuitBreakerService,
+    private readonly stripeBreaker: StripeCircuitBreakerService,
   ) {}
 
   @Public()
@@ -47,7 +47,7 @@ export class HealthController {
   @HttpCode(200)
   async ready(@Res({ passthrough: true }) res: Response) {
     const [db, cache] = await Promise.all([this.checkDb(), this.checkRedis()]);
-    const campay = this.campayBreaker.getState().state; // CLOSED | OPEN | HALF_OPEN
+    const stripe = this.stripeBreaker.getState().state; // CLOSED | OPEN | HALF_OPEN
 
     const allHardOk = db === 'up' && cache === 'up';
     if (!allHardOk) {
@@ -55,9 +55,9 @@ export class HealthController {
       // Body still carries the per-dep verdict so the operator can
       // diagnose without grepping logs.
       res.status(503);
-      return { status: 'degraded', db, redis: cache, campay };
+      return { status: 'degraded', db, redis: cache, stripe };
     }
-    return { status: 'ready', db, redis: cache, campay };
+    return { status: 'ready', db, redis: cache, stripe };
   }
 
   private async checkDb(): Promise<'up' | 'down'> {

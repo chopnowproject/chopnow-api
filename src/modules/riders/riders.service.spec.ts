@@ -421,7 +421,7 @@ describe('RidersService', () => {
         status,
         pickupCode: '1234',
         deliveryCode: '5678',
-        paymentMethod: opts.paymentMethod ?? PaymentMethod.MTN_MOMO,
+        paymentMethod: opts.paymentMethod ?? PaymentMethod.CARD,
         paymentStatus: opts.paymentStatus ?? PaymentStatus.PAID,
         // Finance snapshots — populated by onPaymentSucceeded (7.0b)
         // before any order can reach PICKED_UP. Required by markDelivered's
@@ -463,7 +463,7 @@ describe('RidersService', () => {
 
     it('markDelivered flips PICKED_UP → DELIVERED with status-guarded updateMany + writes ORDER_DELIVERED ledger entries (7.1a)', async () => {
       riderOrder(OrderStatus.PICKED_UP, {
-        paymentMethod: PaymentMethod.MTN_MOMO,
+        paymentMethod: PaymentMethod.CARD,
         paymentStatus: PaymentStatus.PAID,
       });
       await service.markDelivered('user-1', 'o-1', '5678');

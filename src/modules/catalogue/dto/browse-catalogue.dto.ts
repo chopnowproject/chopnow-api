@@ -1,6 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 
 /** Story 2.5 — query params for `GET /catalogue`. */
 export class BrowseCatalogueDto {
@@ -43,4 +43,32 @@ export class BrowseCatalogueDto {
   @IsString()
   @MaxLength(80)
   q?: string;
+
+  @ApiProperty({
+    description:
+      'Page size. Defaults to 20. The response carries a `nextCursor` — pass it back ' +
+      'as `cursor` to fetch the next page (keyset pagination over distance).',
+    required: false,
+    example: 20,
+    minimum: 1,
+    maximum: 50,
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  limit?: number;
+
+  @ApiProperty({
+    description:
+      "Opaque pagination cursor from a previous response's `nextCursor`. Omit for the " +
+      "first page. Encodes the last-seen vendor's distance + id, so paging is stable " +
+      'even if vendors open/close between requests.',
+    required: false,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  cursor?: string;
 }

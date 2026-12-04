@@ -223,7 +223,7 @@ export class VendorPayoutCronService {
               description: `Vendor payout scheduled (period ${periodStart.toISOString()} → ${periodEnd.toISOString()})`,
             },
             {
-              account: LedgerAccount.CAMPAY_FLOAT,
+              account: LedgerAccount.STRIPE_BALANCE,
               amountXAF: -balance.balanceXAF,
               vendorId,
               payoutId: payout.id,

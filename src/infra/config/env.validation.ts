@@ -45,19 +45,30 @@ export const envSchema = Joi.object({
   // Leave unset in dev — rows then stay at SENT until reconciled.
   TWILIO_STATUS_CALLBACK_URL: Joi.string().uri().allow('').optional(),
 
-  CAMPAY_API_URL: Joi.string().uri().optional(),
-  CAMPAY_USERNAME: Joi.string().optional(),
-  CAMPAY_PASSWORD: Joi.string().optional(),
-  // Required in production (the webhook guard hard-fails any request whose
-  // signature can't be verified against this secret — a missing secret in
-  // prod means all real Campay webhooks would be rejected, so we'd rather
-  // fail at boot). Optional in dev/test so contributors don't need a real
-  // Campay account just to start the API.
-  CAMPAY_WEBHOOK_SECRET: Joi.string().min(16).when('NODE_ENV', {
+  // --- Stripe (payments — replaces Campay) ---
+  // Secret or restricted key (sk_/rk_). Optional in dev/test so contributors
+  // can boot the API without a Stripe account; StripeService builds its
+  // client lazily and only payment actions require the key.
+  STRIPE_SECRET_KEY: Joi.string().optional(),
+  // Publishable key (pk_...). Not a secret — the PWA needs it — but kept here
+  // as the single source of truth; served to the client via config endpoint.
+  STRIPE_PUBLISHABLE_KEY: Joi.string().allow('').optional(),
+  // Webhook signing secret (whsec_...). Required in production: the webhook
+  // handler rejects any event whose signature can't be verified, so a missing
+  // secret in prod means all real Stripe events are dropped — fail at boot.
+  STRIPE_WEBHOOK_SECRET: Joi.string().min(16).when('NODE_ENV', {
     is: 'production',
     then: Joi.required(),
     otherwise: Joi.optional(),
   }),
+  // Outbound payout kill-switch. Stripe Connect can't pay out to Cameroon
+  // MoMo wallets, so this stays 'false' — the worker queries PENDING rows
+  // but skips the network call, leaving them for manual settlement.
+  STRIPE_TRANSFERS_ENABLED: Joi.string().valid('true', 'false').default('false'),
+  // Refund kill-switch. When 'false', RefundProcessor logs awareness but
+  // doesn't fire; admin can refund from the Stripe Dashboard and mark the
+  // order REFUNDED via the admin endpoint.
+  STRIPE_REFUNDS_ENABLED: Joi.string().valid('true', 'false').default('true'),
 
   VAPID_PUBLIC_KEY: Joi.string().optional(),
   VAPID_PRIVATE_KEY: Joi.string().optional(),

@@ -209,7 +209,7 @@ export class RiderPayoutCronService {
               description: `Rider payout scheduled (period ${periodStart.toISOString()} → ${periodEnd.toISOString()})`,
             },
             {
-              account: LedgerAccount.CAMPAY_FLOAT,
+              account: LedgerAccount.STRIPE_BALANCE,
               amountXAF: -balance.balanceXAF,
               riderId,
               payoutId: payout.id,

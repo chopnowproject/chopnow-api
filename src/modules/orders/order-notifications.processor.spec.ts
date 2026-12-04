@@ -109,7 +109,7 @@ describe('OrderNotificationsProcessor', () => {
     const createdOrder = {
       code: 'TC-A23F4',
       totalXAF: 4350,
-      paymentMethod: 'MTN_MOMO',
+      paymentMethod: 'CARD',
       items: [{ quantity: 2 }, { quantity: 1 }],
       vendor: {
         whatsappPhone: '+237670000101',
@@ -128,7 +128,7 @@ describe('OrderNotificationsProcessor', () => {
       const payload = webPush.sendToUser.mock.calls[0][1];
       expect(payload.title).toContain('TC-A23F4');
       expect(payload.body).toContain('3 plat');
-      expect(payload.body).toContain('Payé via MTN MoMo');
+      expect(payload.body).toContain('Payé par carte');
       expect(payload.data).toMatchObject({
         kind: 'ORDER_CREATED',
         orderId: 'order-42',
@@ -149,24 +149,21 @@ describe('OrderNotificationsProcessor', () => {
       expect(body).toContain('TC-A23F4');
       expect(body).toContain('3 plat');
       expect(body).toMatch(/4\s350\s*FCFA/);
-      expect(body).toContain('Payé via MTN MoMo');
+      expect(body).toContain('Payé par carte');
       expect(body).toContain('60 secondes');
       expect(body).toContain('tchopnow.app/vendor/commande/order-42');
     });
 
-    it('labels Orange Money distinctly from MTN MoMo', async () => {
-      prisma.order.findUnique.mockResolvedValueOnce({
-        ...createdOrder,
-        paymentMethod: 'ORANGE_MONEY',
-      });
+    it('labels the payment as card (Stripe) on both channels', async () => {
+      prisma.order.findUnique.mockResolvedValueOnce(createdOrder);
 
       await processor.process(job(VENDOR_NEW_ORDER_JOB, { orderId: 'order-42' }));
 
       const pushBody = webPush.sendToUser.mock.calls[0][1].body as string;
-      expect(pushBody).toContain('Payé via Orange Money');
+      expect(pushBody).toContain('Payé par carte');
       expect(pushBody).not.toContain('MTN');
       const waBody = twilio.sendWhatsApp.mock.calls[0][1] as string;
-      expect(waBody).toContain('Payé via Orange Money');
+      expect(waBody).toContain('Payé par carte');
     });
 
     it('skips both channels when the vendor has no whatsappPhone AND push had zero subscriptions', async () => {

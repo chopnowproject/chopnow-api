@@ -1,24 +1,15 @@
-import {
-  BadRequestException,
-  ConflictException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { OrderStatus, PaymentMethod, PaymentStatus } from '@prisma/client';
+import { OrderStatus, PaymentStatus, StripeWebhookEventType } from '@prisma/client';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
-import { CampayWebhookDedupService } from '../../infra/campay/campay-webhook-dedup.service';
-import { CampayService, CampayWebhookPayload } from '../../infra/campay/campay.service';
+import type Stripe from 'stripe';
 import { EnvService } from '../../infra/config/env.service';
 import { PrismaService } from '../../infra/prisma/prisma.service';
 import { RedisService } from '../../infra/redis/redis.service';
+import { StripeWebhookDedupService } from '../../infra/stripe/stripe-webhook-dedup.service';
+import { StripeService } from '../../infra/stripe/stripe.service';
 import { DomainEvents } from '../../shared/events/domain-events';
-import { normalizePhone } from '../../shared/phone/phone.util';
 
-// Story 3.14 — webhook race lock TTL. A second webhook for the same
-// reference can land within milliseconds of the first; the lock keeps
-// them serialised so onPaymentSucceeded can rely on its own check.
-const WEBHOOK_LOCK_TTL_SECONDS = 5;
 const PAY_LOCK_TTL_SECONDS = 30; // POST /pay re-entry guard
 
 const PAYABLE_STATUSES: ReadonlySet<OrderStatus> = new Set([
@@ -26,51 +17,40 @@ const PAYABLE_STATUSES: ReadonlySet<OrderStatus> = new Set([
   // CONFIRMED orders are already paid — never re-pay.
 ]);
 
-const MOMO_METHODS: ReadonlySet<PaymentMethod> = new Set([
-  PaymentMethod.MTN_MOMO,
-  PaymentMethod.ORANGE_MONEY,
-]);
+export interface InitiatePaymentResult {
+  /** Client secret the Payment Element uses to confirm (pi_..._secret_...). */
+  clientSecret: string;
+  /** PaymentIntent id (pi_...) — also stored as Order.paymentReference. */
+  paymentIntentId: string;
+  /** Publishable key for Stripe.js init. Null if not configured server-side. */
+  publishableKey: string | null;
+}
 
 @Injectable()
 export class PaymentsService {
   constructor(
     @InjectPinoLogger(PaymentsService.name) private readonly logger: PinoLogger,
     private readonly prisma: PrismaService,
-    private readonly campay: CampayService,
+    private readonly stripe: StripeService,
     private readonly redis: RedisService,
     private readonly events: EventEmitter2,
     private readonly env: EnvService,
-    private readonly dedup: CampayWebhookDedupService,
+    private readonly dedup: StripeWebhookDedupService,
   ) {}
 
   /**
-   * Story 3.3 / 3.4 — initiate a MoMo collect.
+   * Create (or re-create) a Stripe PaymentIntent for an order and hand the
+   * client secret back to the PWA's Payment Element.
    *
    * Pre-conditions:
    *   - Order belongs to the calling user.
-   *   - Order.paymentMethod is MTN_MOMO or ORANGE_MONEY (the only payment
-   *     methods the pilot supports; runtime guard kept against future
-   *     enum expansion).
-   *   - Order.status is PENDING (not yet paid / cancelled / etc.).
-   *   - paymentStatus ∈ {PENDING, FAILED} — allows retry of a failed attempt.
-   *
-   * On success we store Campay's `reference` on the order, mark
-   * paymentStatus = PROCESSING, and return the reference + the USSD prompt
-   * message so the PWA can show the "Validez sur votre téléphone" screen.
+   *   - Order.status is PENDING (not yet paid / cancelled / in delivery).
+   *   - paymentStatus ∈ {PENDING, FAILED} — allows retry of a failed attempt;
+   *     PROCESSING is rejected so a double-submit can't mint two intents.
    */
-  async initiateMomo(
-    orderId: string,
-    userId: string,
-    payerPhone: string,
-  ): Promise<{ reference: string; status: string; message: string }> {
+  async initiatePayment(orderId: string, userId: string): Promise<InitiatePaymentResult> {
     const order = await this.prisma.order.findUnique({ where: { id: orderId } });
     if (!order || order.userId !== userId) throw new NotFoundException('order_not_found');
-    if (!MOMO_METHODS.has(order.paymentMethod)) {
-      throw new BadRequestException({
-        code: 'payment_method_not_momo',
-        message: 'This payment method does not go through MoMo.',
-      });
-    }
     if (!PAYABLE_STATUSES.has(order.status)) {
       throw new ConflictException({
         code: 'order_not_payable',
@@ -78,10 +58,9 @@ export class PaymentsService {
       });
     }
     if (order.paymentStatus === PaymentStatus.PROCESSING) {
-      // Allow polling consumers to retry, but don't fire a second USSD prompt.
       throw new ConflictException({
         code: 'payment_already_processing',
-        message: 'A payment is already in flight for this order. Wait for the USSD prompt.',
+        message: 'A payment is already in flight for this order.',
       });
     }
 
@@ -92,33 +71,29 @@ export class PaymentsService {
     if (!acquired) {
       throw new ConflictException({
         code: 'payment_already_processing',
-        message: 'A payment is already in flight for this order. Wait for the USSD prompt.',
+        message: 'A payment is already in flight for this order.',
       });
     }
 
     try {
-      const normalizedPhone = normalizePhone(payerPhone);
-      const collect = await this.campay.initiateCollect({
+      const intent = await this.stripe.createPaymentIntent({
         amountXAF: order.totalXAF,
-        payerPhone: normalizedPhone,
-        description: `TchopNow ${order.code}`,
-        externalReference: order.code,
-        webhookUrl: this.env.campay.apiUrl ? this.buildWebhookUrl() : undefined,
+        orderId: order.id,
+        orderCode: order.code,
       });
 
       await this.prisma.order.update({
         where: { id: order.id },
         data: {
-          paymentReference: collect.reference,
-          payerPhone: normalizedPhone,
+          paymentReference: intent.paymentIntentId,
           paymentStatus: PaymentStatus.PROCESSING,
         },
       });
 
       return {
-        reference: collect.reference,
-        status: collect.status,
-        message: 'Validez sur votre téléphone — vous avez ~30 secondes.',
+        clientSecret: intent.clientSecret,
+        paymentIntentId: intent.paymentIntentId,
+        publishableKey: this.env.stripe.publishableKey ?? null,
       };
     } catch (err) {
       // Free the lock on failure so the user can retry.
@@ -128,103 +103,108 @@ export class PaymentsService {
   }
 
   /**
-   * Story 3.14 — receive a Campay webhook.
-   *
-   * Idempotency strategy:
-   *   1. Lock by reference for 5s — prevents a millisecond-spaced duplicate
-   *      from both reaching onPaymentSucceeded simultaneously.
-   *   2. Order.paymentStatus check inside the handler — if already PAID,
-   *      do nothing (the second webhook is a no-op).
+   * Single entry point for every verified Stripe webhook event (the
+   * controller has already checked the signature). Dedups on Stripe's
+   * `event.id`, then routes:
+   *   - payment_intent.*  → handled inline (collection → order CONFIRMED)
+   *   - charge/refund.*   → emitted to the finance module (refund settlement)
+   *   - transfer/payout.* → emitted to the finance module (payout settlement)
    */
-  async handleWebhook(payload: CampayWebhookPayload): Promise<{ received: true }> {
-    const reference = payload.reference ?? payload.external_reference;
-    if (!reference) {
-      this.logger.warn(
-        { event: 'campay_webhook_missing_reference', payload },
-        'Campay webhook missing reference field',
-      );
+  async handleStripeEvent(event: Stripe.Event): Promise<{ received: true }> {
+    const eventType = classifyEvent(event.type);
+    if (!eventType) {
+      // Not an event we act on (e.g. account/balance notifications).
       return { received: true };
     }
 
-    // Step 0 (S3 #88): persistence-layer dedup. If a previous webhook
-    // for this (COLLECT, reference) was already processed, the unique
-    // insert fails and we bail without touching any state. Survives
-    // process restarts unlike the Redis lock below.
+    const reference = extractObjectId(event);
     const dedup = await this.dedup.markProcessed({
-      eventType: 'COLLECT',
+      eventId: event.id,
+      eventType,
       reference,
-      payload,
+      payload: event as unknown,
     });
-    if (!dedup.isFirst) {
-      return { received: true };
+    if (!dedup.isFirst) return { received: true };
+
+    let result: string;
+    if (eventType === StripeWebhookEventType.PAYMENT) {
+      result = await this.handlePaymentIntentEvent(event);
+    } else if (eventType === StripeWebhookEventType.REFUND) {
+      this.events.emit(DomainEvents.STRIPE_REFUND_EVENT, { event });
+      result = 'refund_event_dispatched';
+    } else {
+      this.events.emit(DomainEvents.STRIPE_TRANSFER_EVENT, { event });
+      result = 'transfer_event_dispatched';
     }
 
-    // Step 1: short-lived lock to serialise duplicates inside a single
-    // millisecond window. Belt + suspenders with the dedup table — if
-    // two webhooks slip past the insert race (extremely unlikely), the
-    // Redis lock still serialises them so onPaymentSucceeded can rely
-    // on its own status guard.
-    const lockAcquired = await this.redis.setNX(
-      `lock:payment:${reference}`,
-      '1',
-      WEBHOOK_LOCK_TTL_SECONDS,
-    );
-    if (!lockAcquired) {
-      this.logger.warn(
-        { event: 'campay_webhook_duplicate_ignored', reference },
-        'Duplicate Campay webhook ignored (lock held)',
-      );
-      return { received: true };
-    }
+    await this.dedup.recordResult({ eventId: event.id, result });
+    return { received: true };
+  }
 
-    // Step 2: find the order by external_reference (= our Order.code).
+  private async handlePaymentIntentEvent(event: Stripe.Event): Promise<string> {
+    const pi = event.data.object as Stripe.PaymentIntent;
     const order = await this.prisma.order.findFirst({
-      where: { OR: [{ code: reference }, { paymentReference: reference }] },
+      where: {
+        OR: [
+          { paymentReference: pi.id },
+          ...(pi.metadata?.orderId ? [{ id: pi.metadata.orderId }] : []),
+        ],
+      },
     });
     if (!order) {
       this.logger.warn(
-        { event: 'campay_webhook_unknown_reference', reference },
-        'Campay webhook for unknown reference (no matching order)',
+        { event: 'stripe_webhook_unknown_payment_intent', paymentIntentId: pi.id },
+        'Stripe PaymentIntent event for unknown order',
       );
-      await this.dedup.recordResult({ eventType: 'COLLECT', reference, result: 'no_match' });
-      return { received: true };
+      return 'no_match';
     }
 
-    // Step 3: dispatch by status. Other statuses (PENDING) are no-ops — we
-    // wait for the terminal one.
-    let dedupResult = 'ignored_non_terminal';
-    if (payload.status === 'SUCCESSFUL') {
-      // Re-fetch by id to get the freshest paymentStatus — emit only if
-      // we're transitioning from a non-PAID state. OrdersService.onPaymentSucceeded
-      // also checks paymentStatus, so this is belt + suspenders.
+    if (event.type === 'payment_intent.succeeded') {
+      // Belt + suspenders with OrderPaymentLifecycleService's own status guard.
       this.events.emit(DomainEvents.PAYMENT_SUCCEEDED, {
         orderId: order.id,
-        providerReference: payload.reference ?? reference,
-        payerPhone: payload.phone_number,
+        providerReference: pi.id,
       });
-      dedupResult = 'order_paid_event_emitted';
-    } else if (payload.status === 'FAILED' || payload.status === 'CANCELLED') {
+      return 'order_paid_event_emitted';
+    }
+
+    if (
+      event.type === 'payment_intent.payment_failed' ||
+      event.type === 'payment_intent.canceled'
+    ) {
       if (order.paymentStatus !== PaymentStatus.PAID) {
         await this.prisma.order.update({
           where: { id: order.id },
           data: { paymentStatus: PaymentStatus.FAILED },
         });
-        this.events.emit(DomainEvents.PAYMENT_FAILED, {
-          orderId: order.id,
-          reason: payload.status,
-        });
-        dedupResult = `payment_${payload.status.toLowerCase()}`;
-      } else {
-        dedupResult = 'already_paid_ignored';
+        this.events.emit(DomainEvents.PAYMENT_FAILED, { orderId: order.id, reason: event.type });
+        return `payment_${event.type}`;
       }
+      return 'already_paid_ignored';
     }
 
-    await this.dedup.recordResult({ eventType: 'COLLECT', reference, result: dedupResult });
-    return { received: true };
+    return 'ignored_non_terminal';
   }
+}
 
-  private buildWebhookUrl(): string {
-    // The deploy templates inject APP_URL; we trust it as the public origin.
-    return `${this.env.appUrl}/api/webhooks/campay`;
+/** Map a Stripe event type to our coarse dedup bucket, or null to ignore. */
+function classifyEvent(type: string): StripeWebhookEventType | null {
+  if (type.startsWith('payment_intent.')) return StripeWebhookEventType.PAYMENT;
+  if (
+    type.startsWith('charge.refund') ||
+    type.startsWith('refund.') ||
+    type === 'charge.refunded'
+  ) {
+    return StripeWebhookEventType.REFUND;
   }
+  if (type.startsWith('transfer.') || type.startsWith('payout.')) {
+    return StripeWebhookEventType.TRANSFER;
+  }
+  return null;
+}
+
+/** The Stripe object id this event concerns (pi_/re_/tr_...). */
+function extractObjectId(event: Stripe.Event): string {
+  const obj = event.data.object as { id?: string };
+  return obj.id ?? event.id;
 }

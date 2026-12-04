@@ -75,6 +75,7 @@
     "rxjs": "^7.8.1",
     "sharp": "^0.33.5",
     "ssrf-req-filter": "^1.1.0",
+    "stripe": "^23.2.0",
     "twilio": "^5.4.0",
     "web-push": "^3.6.7"
   },
