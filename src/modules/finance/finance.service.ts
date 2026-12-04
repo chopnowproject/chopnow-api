@@ -14,9 +14,11 @@ import {
   VendorStatus,
   VendorType,
 } from '@prisma/client';
+import { OnEvent } from '@nestjs/event-emitter';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
-import { CampayWebhookDedupService } from '../../infra/campay/campay-webhook-dedup.service';
+import type Stripe from 'stripe';
 import { PrismaService } from '../../infra/prisma/prisma.service';
+import { DomainEvents } from '../../shared/events/domain-events';
 import { LedgerService } from './ledger.service';
 
 // Same threshold the cron uses — keeps admin approval consistent with
@@ -102,7 +104,6 @@ export class FinanceService {
     @InjectPinoLogger(FinanceService.name) private readonly logger: PinoLogger,
     private readonly prisma: PrismaService,
     private readonly ledger: LedgerService,
-    private readonly dedup: CampayWebhookDedupService,
   ) {}
 
   // Reads the vendor's current ledger position. The balance is derived from
@@ -339,7 +340,7 @@ export class FinanceService {
   }
 
   // Manual refund-processing worklist. Ordered oldest-first so ops
-  // triages in order. Story 3.8 (Campay refund API) eventually drains
+  // triages in order. Story 3.8 (Stripe refund API) eventually drains
   // this; until then it's a daily admin task.
   async listRefundQueue(opts: {
     limit?: number;
@@ -620,11 +621,11 @@ export class FinanceService {
               description: 'Vendor on-demand cashout (admin approved)',
             },
             {
-              account: LedgerAccount.CAMPAY_FLOAT,
+              account: LedgerAccount.STRIPE_BALANCE,
               amountXAF: -balance.balanceXAF,
               vendorId: request.vendorId,
               payoutId: payout.id,
-              description: 'Funds leaving platform Campay float',
+              description: 'Funds leaving the Stripe balance',
             },
           ],
         },
@@ -705,245 +706,141 @@ export class FinanceService {
     );
   }
 
-  // ── Outbound transfer webhook (S3 / #216) ────────────────────────
+  // ── Outbound transfer event (S3 / #216) ──────────────────────────
   //
-  // Campay POSTs to /webhooks/campay/transfer after an outbound /withdraw/.
-  // The transfer was initiated by PayoutTransferWorker which set
-  // VendorPayout.campayRef / RiderPayout.campayRef. We resolve by that
-  // reference and flip IN_FLIGHT → PAID (or FAILED) atomically with a
-  // status guard so duplicate webhooks are no-ops.
-  async handleTransferWebhook(payload: {
-    status?: string;
-    reference?: string;
-    external_reference?: string;
-    failure_reason?: string;
-  }): Promise<{ received: true }> {
-    const reference = payload.reference ?? payload.external_reference;
-    if (!reference) {
-      this.logger.warn(
-        { event: 'campay_transfer_webhook_missing_reference', payload },
-        'Campay transfer webhook missing reference field',
-      );
-      return { received: true };
-    }
-    const status = (payload.status ?? '').toUpperCase();
-    const succeeded = status === 'SUCCESSFUL' || status === 'SUCCESS' || status === 'PAID';
-    const failed = status === 'FAILED' || status === 'CANCELLED';
-    if (!succeeded && !failed) {
-      // PENDING or anything else — just ack and wait for the next
-      // callback. Don't record in the dedup table either — the terminal
-      // callback (later) should be the one that books the result.
-      this.logger.info(
-        { event: 'campay_transfer_webhook_ignored', reference, status },
-        'Campay transfer webhook in non-terminal state, ignored',
-      );
-      return { received: true };
-    }
+  // Fired by PaymentsService when Stripe sends a transfer.* event, routed
+  // via DomainEvents.STRIPE_TRANSFER_EVENT (already signature-verified +
+  // deduped on Stripe event.id by the central webhook handler). We resolve
+  // the payout by stripeTransferId and flip IN_FLIGHT → PAID (or FAILED)
+  // with a status guard so re-deliveries are no-ops.
+  //
+  // NOTE: payouts are non-operational for the Cameroon pilot (Stripe Connect
+  // can't pay out to MoMo), so in practice these events won't arrive. The
+  // handler is kept wired + correct for a future Connect-eligible market.
+  @OnEvent(DomainEvents.STRIPE_TRANSFER_EVENT)
+  async onStripeTransferEvent({ event }: { event: Stripe.Event }): Promise<void> {
+    const transfer = event.data.object as { id?: string };
+    const reference = transfer.id;
+    if (!reference) return;
 
-    // S3 #88: persistence-layer dedup. Terminal-status callbacks only
-    // process once per (TRANSFER, reference). Survives restarts and
-    // multi-instance replicas — the unique constraint is the gate.
-    const dedup = await this.dedup.markProcessed({
-      eventType: 'TRANSFER',
-      reference,
-      payload,
-    });
-    if (!dedup.isFirst) {
-      return { received: true };
-    }
+    // transfer.created = funds moved to the connected account (success);
+    // transfer.reversed = clawed back (failure). Other transfer.* types
+    // are non-terminal for our purposes.
+    const succeeded = event.type === 'transfer.created';
+    const failed = event.type === 'transfer.reversed';
+    if (!succeeded && !failed) return;
 
-    // Try VendorPayout first; if no match, RiderPayout. The eventId
-    // prefix in external_reference would be cleaner but Campay's
-    // outbound reference is its own; we just look up by campayRef.
     const now = new Date();
     const vendor = await this.prisma.vendorPayout.findUnique({
-      where: { campayRef: reference },
+      where: { stripeTransferId: reference },
       select: { id: true, status: true },
     });
     if (vendor) {
-      if (vendor.status !== 'IN_FLIGHT') {
-        this.logger.warn(
-          {
-            event: 'campay_transfer_webhook_status_mismatch',
-            payoutKind: 'vendor',
-            payoutId: vendor.id,
-            currentStatus: vendor.status,
-          },
-          'Campay transfer webhook arrived but payout is not IN_FLIGHT — likely duplicate or stale',
-        );
-        await this.dedup.recordResult({
-          eventType: 'TRANSFER',
-          reference,
-          result: `vendor_status_mismatch_${vendor.status.toLowerCase()}`,
-        });
-        return { received: true };
-      }
-      const res = await this.prisma.vendorPayout.updateMany({
+      if (vendor.status !== 'IN_FLIGHT') return;
+      await this.prisma.vendorPayout.updateMany({
         where: { id: vendor.id, status: 'IN_FLIGHT' },
         data: succeeded
           ? { status: 'PAID', paidAt: now }
-          : {
-              status: 'FAILED',
-              failureReason: payload.failure_reason ?? 'campay_reported_failure',
-            },
+          : { status: 'FAILED', failureReason: 'stripe_transfer_reversed' },
       });
-      if (res.count === 1) {
-        this.logger.info(
-          {
-            event: succeeded ? 'payout_transfer_succeeded' : 'payout_transfer_failed',
-            kind: 'vendor',
-            payoutId: vendor.id,
-            reference,
-          },
-          succeeded
-            ? 'vendor payout PAID — Campay confirmed'
-            : 'vendor payout FAILED — Campay rejected',
-        );
-      }
-      await this.dedup.recordResult({
-        eventType: 'TRANSFER',
-        reference,
-        result: succeeded ? 'vendor_paid' : 'vendor_failed',
-      });
-      return { received: true };
+      this.logger.info(
+        {
+          event: succeeded ? 'payout_transfer_succeeded' : 'payout_transfer_failed',
+          kind: 'vendor',
+          payoutId: vendor.id,
+          reference,
+        },
+        succeeded
+          ? 'vendor payout PAID — Stripe confirmed'
+          : 'vendor payout FAILED — Stripe reversed',
+      );
+      return;
     }
 
     const rider = await this.prisma.riderPayout.findUnique({
-      where: { campayRef: reference },
+      where: { stripeTransferId: reference },
       select: { id: true, status: true },
     });
     if (rider) {
-      if (rider.status !== 'IN_FLIGHT') {
-        this.logger.warn(
-          {
-            event: 'campay_transfer_webhook_status_mismatch',
-            payoutKind: 'rider',
-            payoutId: rider.id,
-            currentStatus: rider.status,
-          },
-          'Campay transfer webhook arrived but payout is not IN_FLIGHT — likely duplicate or stale',
-        );
-        await this.dedup.recordResult({
-          eventType: 'TRANSFER',
-          reference,
-          result: `rider_status_mismatch_${rider.status.toLowerCase()}`,
-        });
-        return { received: true };
-      }
-      const res = await this.prisma.riderPayout.updateMany({
+      if (rider.status !== 'IN_FLIGHT') return;
+      await this.prisma.riderPayout.updateMany({
         where: { id: rider.id, status: 'IN_FLIGHT' },
         data: succeeded
           ? { status: 'PAID', paidAt: now }
-          : {
-              status: 'FAILED',
-              failureReason: payload.failure_reason ?? 'campay_reported_failure',
-            },
+          : { status: 'FAILED', failureReason: 'stripe_transfer_reversed' },
       });
-      if (res.count === 1) {
-        this.logger.info(
-          {
-            event: succeeded ? 'payout_transfer_succeeded' : 'payout_transfer_failed',
-            kind: 'rider',
-            payoutId: rider.id,
-            reference,
-          },
-          succeeded
-            ? 'rider payout PAID — Campay confirmed'
-            : 'rider payout FAILED — Campay rejected',
-        );
-      }
-      await this.dedup.recordResult({
-        eventType: 'TRANSFER',
-        reference,
-        result: succeeded ? 'rider_paid' : 'rider_failed',
-      });
-      return { received: true };
+      this.logger.info(
+        {
+          event: succeeded ? 'payout_transfer_succeeded' : 'payout_transfer_failed',
+          kind: 'rider',
+          payoutId: rider.id,
+          reference,
+        },
+        succeeded
+          ? 'rider payout PAID — Stripe confirmed'
+          : 'rider payout FAILED — Stripe reversed',
+      );
+      return;
     }
 
     this.logger.warn(
-      { event: 'campay_transfer_webhook_unknown_reference', reference },
-      'Campay transfer webhook reference matched no payout',
+      { event: 'stripe_transfer_event_unknown_reference', reference },
+      'Stripe transfer event matched no payout',
     );
-    await this.dedup.recordResult({ eventType: 'TRANSFER', reference, result: 'no_match' });
-    return { received: true };
   }
 
-  // ── Refund webhook (S3 / #90) ─────────────────────────────────────
+  // ── Refund event (S3 / #90) ───────────────────────────────────────
   //
-  // Campay calls POST /webhooks/campay/refund after the outbound refund
-  // /withdraw/ settles. We resolve the order by refundCampayRef, flip
-  // paymentStatus REFUND_PENDING → REFUNDED, and write the "settle the
-  // refund" ledger pair (REFUND_PAYABLE + / CAMPAY_FLOAT −).
-  async handleRefundWebhook(payload: {
-    status?: string;
-    reference?: string;
-    external_reference?: string;
-    failure_reason?: string;
-  }): Promise<{ received: true }> {
-    const reference = payload.reference ?? payload.external_reference;
-    if (!reference) {
-      this.logger.warn(
-        { event: 'campay_refund_webhook_missing_reference', payload },
-        'Campay refund webhook missing reference field',
-      );
-      return { received: true };
+  // Fired by PaymentsService on a Stripe charge.refunded / refund.updated
+  // event (signature-verified + deduped centrally). We resolve the order by
+  // refundStripeRef, flip paymentStatus REFUND_PENDING → REFUNDED, and write
+  // the "settle the refund" ledger pair (REFUND_PAYABLE + / STRIPE_BALANCE −).
+  @OnEvent(DomainEvents.STRIPE_REFUND_EVENT)
+  async onStripeRefundEvent({ event }: { event: Stripe.Event }): Promise<void> {
+    // charge.refunded carries a Charge (refund is the first embedded refund);
+    // refund.updated/created carries the Refund object directly.
+    let refund: { id?: string; status?: string | null } | null;
+    if (event.type === 'charge.refunded') {
+      const charge = event.data.object as Stripe.Charge;
+      refund = charge.refunds?.data?.[0] ?? null;
+    } else {
+      refund = event.data.object as Stripe.Refund;
     }
-    const status = (payload.status ?? '').toUpperCase();
-    const succeeded = status === 'SUCCESSFUL' || status === 'SUCCESS' || status === 'PAID';
-    const failed = status === 'FAILED' || status === 'CANCELLED';
-    if (!succeeded && !failed) {
-      this.logger.info(
-        { event: 'campay_refund_webhook_ignored', reference, status },
-        'Campay refund webhook in non-terminal state, ignored',
-      );
-      return { received: true };
-    }
+    if (!refund?.id) return;
 
-    const dedup = await this.dedup.markProcessed({
-      eventType: 'REFUND',
-      reference,
-      payload,
-    });
-    if (!dedup.isFirst) {
-      return { received: true };
-    }
+    const succeeded = refund.status === 'succeeded';
+    const failed = refund.status === 'failed' || refund.status === 'canceled';
+    if (!succeeded && !failed) return;
 
     const order = await this.prisma.order.findUnique({
-      where: { refundCampayRef: reference },
+      where: { refundStripeRef: refund.id },
       select: { id: true, code: true, totalXAF: true, paymentStatus: true },
     });
     if (!order) {
       this.logger.warn(
-        { event: 'campay_refund_webhook_unknown_reference', reference },
-        'Campay refund webhook reference matched no order',
+        { event: 'stripe_refund_event_unknown_reference', reference: refund.id },
+        'Stripe refund event matched no order',
       );
-      await this.dedup.recordResult({ eventType: 'REFUND', reference, result: 'no_match' });
-      return { received: true };
+      return;
     }
 
     if (order.paymentStatus !== PaymentStatus.REFUND_PENDING) {
-      // Already settled (REFUNDED) or somehow rolled back — log + ack.
       this.logger.warn(
         {
-          event: 'campay_refund_webhook_status_mismatch',
+          event: 'stripe_refund_event_status_mismatch',
           orderId: order.id,
           currentStatus: order.paymentStatus,
         },
-        'Campay refund webhook arrived but order is not REFUND_PENDING — likely duplicate or stale',
+        'Stripe refund event arrived but order is not REFUND_PENDING — likely duplicate or stale',
       );
-      await this.dedup.recordResult({
-        eventType: 'REFUND',
-        reference,
-        result: `status_mismatch_${order.paymentStatus.toLowerCase()}`,
-      });
-      return { received: true };
+      return;
     }
 
     const now = new Date();
     if (succeeded) {
-      // Settle: REFUND_PAYABLE + / CAMPAY_FLOAT − in the same transaction
+      // Settle: REFUND_PAYABLE + / STRIPE_BALANCE − in the same transaction
       // as the status flip. Status-guarded updateMany prevents duplicate
-      // settlement when two webhook deliveries slip past the dedup row.
+      // settlement when two deliveries slip past the central dedup.
       await this.prisma.$transaction(async (tx) => {
         const res = await tx.order.updateMany({
           where: { id: order.id, paymentStatus: PaymentStatus.REFUND_PENDING },
@@ -962,10 +859,10 @@ export class FinanceService {
                 description: `Refund settled — liability cleared for order ${order.code}`,
               },
               {
-                account: LedgerAccount.CAMPAY_FLOAT,
+                account: LedgerAccount.STRIPE_BALANCE,
                 amountXAF: -order.totalXAF,
                 orderId: order.id,
-                description: 'Refund funds left platform Campay float',
+                description: 'Refund funds left the Stripe balance',
               },
             ],
           },
@@ -977,40 +874,26 @@ export class FinanceService {
           event: 'refund_settled',
           orderId: order.id,
           totalXAF: order.totalXAF,
-          reference,
+          reference: refund.id,
         },
-        'refund settled — Campay confirmed, paymentStatus REFUNDED',
+        'refund settled — Stripe confirmed, paymentStatus REFUNDED',
       );
-      await this.dedup.recordResult({ eventType: 'REFUND', reference, result: 'refunded' });
     } else {
-      // Campay rejected the outbound transfer. Leave paymentStatus as
-      // REFUND_PENDING but record the failure so admin sees it; the
-      // RefundProcessor's retry loop will pick it up after the lock
-      // expires (or admin can manually reset via #85 escalation).
+      // Stripe reported the refund failed. Reset the row so RefundProcessor
+      // retries (or admin resets via #85 escalation).
       await this.prisma.order.update({
         where: { id: order.id },
         data: {
-          refundCampayRef: null,
+          refundStripeRef: null,
           refundInitiatedAt: null,
-          refundFailureReason: payload.failure_reason ?? 'campay_reported_failure',
+          refundFailureReason: 'stripe_reported_failure',
         },
       });
       this.logger.error(
-        {
-          event: 'refund_failed_at_settlement',
-          orderId: order.id,
-          reference,
-          reason: payload.failure_reason ?? null,
-        },
-        'refund failed at Campay settlement — row reset for retry',
+        { event: 'refund_failed_at_settlement', orderId: order.id, reference: refund.id },
+        'refund failed at Stripe settlement — row reset for retry',
       );
-      await this.dedup.recordResult({
-        eventType: 'REFUND',
-        reference,
-        result: 'settlement_failed',
-      });
     }
-    return { received: true };
   }
 
   // ── Admin remediation (#85) ───────────────────────────────────────
@@ -1019,19 +902,19 @@ export class FinanceService {
   //   - retryPayout: flip FAILED → PENDING so PayoutTransferWorker picks
   //     it up on the next 5-min sweep
   //   - manualMarkPaid: flip any non-PAID status → PAID with an
-  //     admin-supplied campayRef (the founder fired the transfer in the
-  //     Campay UI manually). Adds an audit-friendly note.
+  //     admin-supplied stripeTransferId (the founder fired the transfer in the
+  //     Stripe Dashboard manually). Adds an audit-friendly note.
   //
   // Both endpoints are admin-only (controller-level @Roles). No ledger
   // writes here — the payout's ledger entries already exist from when
   // PayoutTransferWorker / RefundProcessor first ran. The retry path
-  // doesn't rewrite ledger; it just lets the next worker tick try Campay
-  // again. The manual-mark-paid path acknowledges that Campay actually
-  // did move the money (admin verified in Campay UI); ledger stays as-is.
+  // doesn't rewrite ledger; it just lets the next worker tick try Stripe
+  // again. The manual-mark-paid path acknowledges that Stripe actually
+  // did move the money (admin verified in Stripe Dashboard); ledger stays as-is.
   async retryVendorPayout(payoutId: string, adminUserId: string): Promise<{ status: 'PENDING' }> {
     const res = await this.prisma.vendorPayout.updateMany({
       where: { id: payoutId, status: 'FAILED' },
-      data: { status: 'PENDING', failureReason: null, sentAt: null, campayRef: null },
+      data: { status: 'PENDING', failureReason: null, sentAt: null, stripeTransferId: null },
     });
     if (res.count === 0) {
       throw new ConflictException({
@@ -1049,7 +932,7 @@ export class FinanceService {
   async retryRiderPayout(payoutId: string, adminUserId: string): Promise<{ status: 'PENDING' }> {
     const res = await this.prisma.riderPayout.updateMany({
       where: { id: payoutId, status: 'FAILED' },
-      data: { status: 'PENDING', failureReason: null, sentAt: null, campayRef: null },
+      data: { status: 'PENDING', failureReason: null, sentAt: null, stripeTransferId: null },
     });
     if (res.count === 0) {
       throw new ConflictException({
@@ -1066,7 +949,7 @@ export class FinanceService {
 
   async manualMarkVendorPayoutPaid(
     payoutId: string,
-    campayRef: string,
+    stripeTransferId: string,
     adminUserId: string,
     note?: string,
   ): Promise<{ status: 'PAID' }> {
@@ -1075,7 +958,7 @@ export class FinanceService {
       data: {
         status: 'PAID',
         paidAt: new Date(),
-        campayRef,
+        stripeTransferId,
         failureReason: note ? `MANUAL_PAID: ${note}` : null,
       },
     });
@@ -1086,7 +969,7 @@ export class FinanceService {
       });
     }
     this.logger.warn(
-      { event: 'vendor_payout_manual_paid', payoutId, campayRef, adminUserId },
+      { event: 'vendor_payout_manual_paid', payoutId, stripeTransferId, adminUserId },
       'admin manually marked vendor payout PAID',
     );
     return { status: 'PAID' };
@@ -1094,7 +977,7 @@ export class FinanceService {
 
   async manualMarkRiderPayoutPaid(
     payoutId: string,
-    campayRef: string,
+    stripeTransferId: string,
     adminUserId: string,
     note?: string,
   ): Promise<{ status: 'PAID' }> {
@@ -1103,7 +986,7 @@ export class FinanceService {
       data: {
         status: 'PAID',
         paidAt: new Date(),
-        campayRef,
+        stripeTransferId,
         failureReason: note ? `MANUAL_PAID: ${note}` : null,
       },
     });
@@ -1114,7 +997,7 @@ export class FinanceService {
       });
     }
     this.logger.warn(
-      { event: 'rider_payout_manual_paid', payoutId, campayRef, adminUserId },
+      { event: 'rider_payout_manual_paid', payoutId, stripeTransferId, adminUserId },
       'admin manually marked rider payout PAID',
     );
     return { status: 'PAID' };

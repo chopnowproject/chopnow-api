@@ -103,7 +103,7 @@ describe('VendorPayoutCronService', () => {
           payoutId: 'payout-1',
         }),
         expect.objectContaining({
-          account: 'CAMPAY_FLOAT',
+          account: 'STRIPE_BALANCE',
           amountXAF: -4230,
           vendorId: 'v-1',
           payoutId: 'payout-1',

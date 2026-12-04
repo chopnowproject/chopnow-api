@@ -18,7 +18,7 @@ import { JwtRevocationService } from '../auth/jwt-revocation.service';
 // In one transaction the admin can choose any combination of:
 //   - consumerRefund:       Order.paymentStatus → REFUND_PENDING
 //                           RefundProcessor picks it up next sweep
-//                           (#90 handles the Campay-side fire + settle)
+//                           (#90 handles the Stripe-side refund + settle)
 //   - vendorCompensation:   ADJUSTMENT ledger entry crediting VENDOR_PAYABLE
 //                           by (subtotal - commissionXAF) — platform eats
 //                           the food cost out of PLATFORM_REVENUE

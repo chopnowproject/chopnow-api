@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { LedgerAccount, LedgerEventType, PaymentStatus } from '@prisma/client';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
-import { CampayService } from '../../infra/campay/campay.service';
+import { StripeService } from '../../infra/stripe/stripe.service';
 import { EnvService } from '../../infra/config/env.service';
 import { PrismaService } from '../../infra/prisma/prisma.service';
 import { LedgerService } from './ledger.service';
@@ -13,20 +13,20 @@ import { LedgerService } from './ledger.service';
 // Two-phase lifecycle on Order:
 //   1. RefundProcessor sees paymentStatus=REFUND_PENDING with refundInitiatedAt
 //      null → status-guarded updateMany locks refundInitiatedAt=now.
-//   2. Calls Campay /withdraw/. On success persists refundCampayRef and
+//   2. Calls Stripe refunds API. On success persists refundStripeRef and
 //      writes the "release escrow" ledger pair. On failure clears
 //      refundInitiatedAt so the next sweep retries (with a 5-min cooldown
 //      via refundFailureReason being set).
-//   3. Campay webhook later flips paymentStatus → REFUNDED and writes the
+//   3. Stripe refund event later flips paymentStatus → REFUNDED and writes the
 //      "settle the refund" ledger pair (handled in FinanceService.handleRefundWebhook).
 //
 // Ledger pairs:
-//   On initiation (refund accepted by Campay):
+//   On initiation (refund accepted by Stripe):
 //     CUSTOMER_ESCROW + totalXAF   (release the held customer money)
 //     REFUND_PAYABLE  - totalXAF   (platform owes customer)
 //   On webhook confirmation (refund settled):
 //     REFUND_PAYABLE  + totalXAF
-//     CAMPAY_FLOAT    - totalXAF   (money actually left Campay)
+//     STRIPE_BALANCE    - totalXAF   (money actually left the Stripe balance)
 
 const MAX_REFUNDS_PER_RUN = 25;
 
@@ -35,7 +35,7 @@ export class RefundProcessorService {
   constructor(
     @InjectPinoLogger(RefundProcessorService.name) private readonly logger: PinoLogger,
     private readonly prisma: PrismaService,
-    private readonly campay: CampayService,
+    private readonly stripe: StripeService,
     private readonly ledger: LedgerService,
     private readonly env: EnvService,
   ) {}
@@ -43,12 +43,12 @@ export class RefundProcessorService {
   @Cron(CronExpression.EVERY_5_MINUTES)
   async sweepPendingRefunds(): Promise<void> {
     const startedAt = new Date();
-    const refundsEnabled = this.env.campay.refundsEnabled === true;
+    const refundsEnabled = this.env.stripe.refundsEnabled === true;
 
     let attempted = 0;
     let initiated = 0;
     let skippedManualMode = 0;
-    let skippedMissingPayerPhone = 0;
+    let skippedMissingPaymentRef = 0;
     let failedCount = 0;
 
     const candidates = await this.prisma.order.findMany({
@@ -58,26 +58,26 @@ export class RefundProcessorService {
       },
       orderBy: { cancelledAt: 'asc' },
       take: MAX_REFUNDS_PER_RUN,
-      select: { id: true, code: true, totalXAF: true, payerPhone: true },
+      // paymentReference is the Stripe PaymentIntent id — a Stripe refund
+      // goes back to the original charge, so that's all we need (no payer
+      // phone, unlike the old MoMo reverse-transfer).
+      select: { id: true, code: true, totalXAF: true, paymentReference: true },
     });
 
     for (const o of candidates) {
       attempted += 1;
-      if (!o.payerPhone) {
-        // Without payerPhone we can't refund — escalate to admin.
-        skippedMissingPayerPhone += 1;
+      if (!o.paymentReference) {
+        // No PaymentIntent on record — can't refund via Stripe; escalate.
+        skippedMissingPaymentRef += 1;
         await this.prisma.order
           .update({
             where: { id: o.id },
-            data: { refundFailureReason: 'missing_payer_phone' },
+            data: { refundFailureReason: 'missing_payment_reference' },
           })
           .catch(() => undefined);
         this.logger.warn(
-          {
-            event: 'refund_skipped_missing_phone',
-            orderId: o.id,
-          },
-          'Refund skipped — order has no payerPhone, manual admin action required',
+          { event: 'refund_skipped_missing_payment_ref', orderId: o.id },
+          'Refund skipped — order has no Stripe PaymentIntent, manual admin action required',
         );
         continue;
       }
@@ -85,7 +85,7 @@ export class RefundProcessorService {
         orderId: o.id,
         orderCode: o.code,
         totalXAF: o.totalXAF,
-        payerPhone: o.payerPhone,
+        paymentIntentId: o.paymentReference,
         refundsEnabled,
       });
       if (outcome === 'initiated') initiated += 1;
@@ -102,7 +102,7 @@ export class RefundProcessorService {
         attempted,
         initiated,
         skippedManualMode,
-        skippedMissingPayerPhone,
+        skippedMissingPaymentRef,
         failed: failedCount,
       },
       'refund processor completed',
@@ -113,7 +113,7 @@ export class RefundProcessorService {
     orderId: string;
     orderCode: string;
     totalXAF: number;
-    payerPhone: string;
+    paymentIntentId: string;
     refundsEnabled: boolean;
   }): Promise<'initiated' | 'skipped_manual' | 'failed' | 'race_lost'> {
     if (!args.refundsEnabled) {
@@ -123,7 +123,7 @@ export class RefundProcessorService {
           orderId: args.orderId,
           totalXAF: args.totalXAF,
         },
-        'Refund skipped — CAMPAY_REFUNDS_ENABLED=false (manual fire mode)',
+        'Refund skipped — STRIPE_REFUNDS_ENABLED=false (manual fire mode)',
       );
       return 'skipped_manual';
     }
@@ -144,21 +144,20 @@ export class RefundProcessorService {
     }
 
     try {
-      const result = await this.campay.initiateRefund({
+      const result = await this.stripe.createRefund({
+        paymentIntentId: args.paymentIntentId,
         amountXAF: args.totalXAF,
-        toPhone: args.payerPhone,
-        description: `Remboursement ChopNow ${args.orderCode}`,
-        externalReference: `refund:${args.orderId}`,
+        orderId: args.orderId,
       });
 
-      // Persist Campay ref + write the "release escrow" ledger pair
-      // atomically. If either fails the whole thing rolls back — next
-      // sweep will see refundInitiatedAt set but no campayRef and the
+      // Persist the Stripe refund id + write the "release escrow" ledger
+      // pair atomically. If either fails the whole thing rolls back — next
+      // sweep will see refundInitiatedAt set but no refundStripeRef and the
       // status guard prevents double-fire.
       await this.prisma.$transaction(async (tx) => {
         await tx.order.update({
           where: { id: args.orderId },
-          data: { refundCampayRef: result.reference },
+          data: { refundStripeRef: result.refundId },
         });
         await this.ledger.recordTransaction(
           {
@@ -188,9 +187,9 @@ export class RefundProcessorService {
           event: 'refund_initiated',
           orderId: args.orderId,
           totalXAF: args.totalXAF,
-          campayRef: result.reference,
+          refundStripeRef: result.refundId,
         },
-        'refund initiated — escrow released, awaiting Campay settlement webhook',
+        'refund initiated — escrow released, awaiting Stripe settlement event',
       );
       return 'initiated';
     } catch (err) {
@@ -210,7 +209,7 @@ export class RefundProcessorService {
           totalXAF: args.totalXAF,
           reason,
         },
-        'Campay refund call failed — row reset for retry',
+        'Stripe refund call failed — row reset for retry',
       );
       return 'failed';
     }

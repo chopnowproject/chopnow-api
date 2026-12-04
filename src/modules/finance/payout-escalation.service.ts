@@ -14,7 +14,7 @@ import { PrismaService } from '../../infra/prisma/prisma.service';
 //   - VendorPayout / RiderPayout IN_FLIGHT for > 30 minutes →
 //     Campay's webhook is overdue. Either lost the callback or Campay
 //     is in a bad state. Escalate.
-//   - Order in REFUND_PENDING with refundInitiatedAt set + refundCampayRef
+//   - Order in REFUND_PENDING with refundInitiatedAt set + refundStripeRef
 //     also set but no refundedAt for > 30 minutes → same shape.
 
 const STALE_IN_FLIGHT_MINUTES = 30;
@@ -122,7 +122,7 @@ export class PayoutEscalationService {
     const staleRefunds = await this.prisma.order.findMany({
       where: {
         paymentStatus: PaymentStatus.REFUND_PENDING,
-        refundCampayRef: { not: null },
+        refundStripeRef: { not: null },
         refundInitiatedAt: { lt: staleThreshold },
         refundedAt: null,
       },

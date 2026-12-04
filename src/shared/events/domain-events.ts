@@ -31,6 +31,11 @@ export const DomainEvents = {
   PAYMENT_SUCCEEDED: 'payment.succeeded',
   PAYMENT_FAILED: 'payment.failed',
   PAYMENT_REFUNDED: 'payment.refunded',
+  // Raw Stripe webhook routing — the single /webhooks/stripe endpoint
+  // verifies + dedups, then fans non-payment events out to the finance
+  // module via these (keeps payments↔finance decoupled; no circular import).
+  STRIPE_REFUND_EVENT: 'stripe.refund_event',
+  STRIPE_TRANSFER_EVENT: 'stripe.transfer_event',
 
   // Vendor
   VENDOR_VALIDATED: 'vendor.validated',

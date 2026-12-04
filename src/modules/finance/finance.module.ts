@@ -1,9 +1,7 @@
 import { Module } from '@nestjs/common';
-import { CampayModule } from '../../infra/campay/campay.module';
+import { StripeModule } from '../../infra/stripe/stripe.module';
 import { PrismaModule } from '../../infra/prisma/prisma.module';
 import { PaymentsModule } from '../payments/payments.module';
-import { CampayRefundWebhookController } from './campay-refund-webhook.controller';
-import { CampayTransferWebhookController } from './campay-transfer-webhook.controller';
 import { FinanceService } from './finance.service';
 import { LedgerService } from './ledger.service';
 import { PayoutEscalationService } from './payout-escalation.service';
@@ -22,8 +20,7 @@ import { VendorPayoutCronService } from './vendor-payout-cron.service';
  * into onPaymentSucceeded, refund flow, payout crons.
  */
 @Module({
-  imports: [PrismaModule, CampayModule, PaymentsModule],
-  controllers: [CampayTransferWebhookController, CampayRefundWebhookController],
+  imports: [PrismaModule, StripeModule, PaymentsModule],
   providers: [
     LedgerService,
     FinanceService,

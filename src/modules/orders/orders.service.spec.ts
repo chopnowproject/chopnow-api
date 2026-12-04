@@ -62,7 +62,7 @@ describe('Orders module services', () => {
       { itemId: 'i-1', quantity: 2 },
       { itemId: 'i-2', quantity: 1 },
     ],
-    paymentMethod: PaymentMethod.MTN_MOMO,
+    paymentMethod: PaymentMethod.CARD,
     noteForVendor: 'Sans piment',
     deliveryLat: 4.0511,
     deliveryLng: 9.7679,
@@ -562,7 +562,7 @@ describe('Orders module services', () => {
         userId: 'consumer-1',
         status,
         paymentStatus: PaymentStatus.PAID,
-        paymentMethod: PaymentMethod.MTN_MOMO,
+        paymentMethod: PaymentMethod.CARD,
         totalXAF: 4900,
         scheduledFor: new Date(Date.now() + 6 * 3600_000),
       });
@@ -712,7 +712,7 @@ describe('Orders module services', () => {
         userId: 'consumer-1',
         status: OrderStatus.ACCEPTED,
         paymentStatus: PaymentStatus.PAID,
-        paymentMethod: PaymentMethod.MTN_MOMO,
+        paymentMethod: PaymentMethod.CARD,
         totalXAF: 4949,
         scheduledFor: new Date(Date.now() + 6 * 3600_000),
       });
@@ -912,7 +912,7 @@ describe('Orders module services', () => {
         code: 'TC-ABCDE',
         vendorId: 'v-1',
         userId: 'user-1',
-        paymentMethod: PaymentMethod.MTN_MOMO,
+        paymentMethod: PaymentMethod.CARD,
         paymentStatus: PaymentStatus.PENDING,
         payerPhone: null,
         scheduledFor: null,
@@ -1009,14 +1009,14 @@ describe('Orders module services', () => {
         expect(data.riderShareXAF).toBe(260);
         expect(data.platformFeeXAF).toBe(410);
 
-        // 7.1a ledger entries: CAMPAY_FLOAT +4900 / CUSTOMER_ESCROW -4900
+        // 7.1a ledger entries: STRIPE_BALANCE +4900 / CUSTOMER_ESCROW -4900
         expect(ledger.recordTransaction).toHaveBeenCalledTimes(1);
         const [input, tx] = ledger.recordTransaction.mock.calls[0];
         expect(input.eventId).toBe('payment:order-1');
         expect(input.eventType).toBe('PAYMENT_RECEIVED');
         expect(input.entries).toEqual([
           expect.objectContaining({
-            account: 'CAMPAY_FLOAT',
+            account: 'STRIPE_BALANCE',
             amountXAF: 4900,
             orderId: 'order-1',
           }),

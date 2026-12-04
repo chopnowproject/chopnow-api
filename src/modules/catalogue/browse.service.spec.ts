@@ -99,8 +99,9 @@ describe('BrowseService', () => {
 
       // tagged-template invocation: first arg is the strings array, rest are bindings.
       // Order: lng+lat for ST_Distance, status enum, lng+lat for ST_DWithin, radius m,
-      // then the optional search-filter fragment (Prisma.empty when q is absent).
-      // lng comes BEFORE lat in PostGIS ST_MakePoint.
+      // the optional search-filter fragment (Prisma.empty when q is absent), the
+      // optional keyset-cursor fragment (Prisma.empty when no cursor), then the
+      // lookahead LIMIT (page size + 1). lng comes BEFORE lat in PostGIS ST_MakePoint.
       const args = prisma.$queryRaw.mock.calls[0];
       const bindings = args.slice(1);
       expect(bindings).toEqual([
@@ -110,7 +111,9 @@ describe('BrowseService', () => {
         9.7679,
         4.0511,
         5000,
-        Prisma.empty,
+        Prisma.empty, // search filter
+        Prisma.empty, // keyset cursor
+        21, // default page size (20) + 1 lookahead row
       ]);
     });
 
@@ -119,8 +122,10 @@ describe('BrowseService', () => {
 
       await service.browse({ lat: 4.0511, lng: 9.7679, q: 'Ndolé' });
 
-      const args = prisma.$queryRaw.mock.calls[0];
-      const searchFilter = args[args.length - 1] as Prisma.Sql;
+      // Search filter sits at index 6 (0-based) in the bindings — after the geo
+      // params, before the keyset fragment and the LIMIT.
+      const bindings = prisma.$queryRaw.mock.calls[0].slice(1);
+      const searchFilter = bindings[6] as Prisma.Sql;
       expect(searchFilter.sql).toContain('v.name ILIKE');
       expect(searchFilter.sql).toContain('v.badge ILIKE');
       expect(searchFilter.sql).toContain('EXISTS');
@@ -133,9 +138,74 @@ describe('BrowseService', () => {
 
       await service.browse({ lat: 4.0511, lng: 9.7679 });
 
-      const args = prisma.$queryRaw.mock.calls[0];
-      const searchFilter = args[args.length - 1] as Prisma.Sql;
-      expect(searchFilter).toBe(Prisma.empty);
+      const bindings = prisma.$queryRaw.mock.calls[0].slice(1);
+      expect(bindings[6]).toBe(Prisma.empty);
+    });
+
+    describe('pagination (keyset cursor)', () => {
+      // 21 = default page size (20) + 1 lookahead row.
+      const row = (i: number) => ({
+        id: `v-${i}`,
+        name: `Vendor ${i}`,
+        type: VendorType.INFORMAL,
+        badge: null,
+        quartier: 'Makepe',
+        profile_photo_url: null,
+        description: null,
+        is_open: true,
+        hours: null,
+        distance_m: i * 100,
+      });
+
+      it('returns nextCursor=null and no keyset filter on the first full-fit page', async () => {
+        // Fewer rows than the lookahead limit → this is the last page.
+        prisma.$queryRaw.mockResolvedValue([row(1), row(2), row(3)]);
+
+        const result = await service.browse({ lat: 4.0511, lng: 9.7679 });
+
+        expect(result.vendors).toHaveLength(3);
+        expect(result.nextCursor).toBeNull();
+        // No cursor supplied → keyset fragment is Prisma.empty.
+        const bindings = prisma.$queryRaw.mock.calls[0].slice(1);
+        expect(bindings[7]).toBe(Prisma.empty);
+      });
+
+      it('mints a nextCursor and drops the lookahead row when a full page comes back', async () => {
+        // 21 rows returned (limit 20 + 1 lookahead) → there IS a next page.
+        const rows = Array.from({ length: 21 }, (_, i) => row(i + 1));
+        prisma.$queryRaw.mockResolvedValue(rows);
+
+        const result = await service.browse({ lat: 4.0511, lng: 9.7679 });
+
+        // Lookahead row is trimmed — only `limit` vendors are returned.
+        expect(result.vendors).toHaveLength(20);
+        expect(result.vendors[19].id).toBe('v-20');
+        expect(result.nextCursor).not.toBeNull();
+        // Cursor encodes the LAST returned row's (distance, id), not the lookahead.
+        const decoded = JSON.parse(Buffer.from(result.nextCursor!, 'base64url').toString('utf8'));
+        expect(decoded).toEqual({ d: 2000, id: 'v-20' });
+      });
+
+      it('applies the keyset filter and clamps page size to MAX when a cursor is supplied', async () => {
+        prisma.$queryRaw.mockResolvedValue([]);
+        const cursor = Buffer.from(JSON.stringify({ d: 1500, id: 'v-9' })).toString('base64url');
+
+        await service.browse({ lat: 4.0511, lng: 9.7679, cursor, limit: 500 });
+
+        const bindings = prisma.$queryRaw.mock.calls[0].slice(1);
+        const keyset = bindings[7] as Prisma.Sql;
+        expect(keyset.sql).toContain('t.distance_m >');
+        expect(keyset.sql).toContain('t.id >');
+        expect(keyset.values).toEqual([1500, 1500, 'v-9']);
+        // limit 500 is clamped to MAX_PAGE_SIZE (50) → lookahead LIMIT is 51.
+        expect(bindings[8]).toBe(51);
+      });
+
+      it('rejects a malformed cursor with 400', async () => {
+        await expect(
+          service.browse({ lat: 4.0511, lng: 9.7679, cursor: 'not-base64-json' }),
+        ).rejects.toThrow('invalid_cursor');
+      });
     });
   });
 

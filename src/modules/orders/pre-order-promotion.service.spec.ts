@@ -45,7 +45,7 @@ describe('PreOrderPromotionService (#187)', () => {
       code: 'TC-ABCDE',
       vendorId: 'v-1',
       userId: 'user-1',
-      paymentMethod: PaymentMethod.MTN_MOMO,
+      paymentMethod: PaymentMethod.CARD,
       scheduledFor: new Date(FAKE_NOW.getTime() + 30 * 60_000), // in 30 min — well inside the 60-min lead
     };
   }

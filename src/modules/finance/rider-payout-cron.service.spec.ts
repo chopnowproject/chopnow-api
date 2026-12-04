@@ -101,7 +101,7 @@ describe('RiderPayoutCronService', () => {
           payoutId: 'rp-1',
         }),
         expect.objectContaining({
-          account: 'CAMPAY_FLOAT',
+          account: 'STRIPE_BALANCE',
           amountXAF: -1560,
           riderId: 'r-1',
           payoutId: 'rp-1',

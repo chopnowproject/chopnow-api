@@ -16,7 +16,7 @@ import { ACCEPTANCE_TTL_SECONDS, PRE_ORDER_NOTIFICATION_LEAD_MINUTES } from './o
  *   - Snapshot commission, rider share, platform fee from the rate
  *     captured at order creation (never re-read — that would erase audit
  *     history per ADR-0005)
- *   - Write the paired CAMPAY_FLOAT / CUSTOMER_ESCROW ledger entries
+ *   - Write the paired STRIPE_BALANCE / CUSTOMER_ESCROW ledger entries
  *   - Immediate flow: emit ORDER_CREATED + schedule the 60s expiry job
  *   - Pre-order flow: schedule the delayed promotion at
  *     `scheduledFor - lead window`
@@ -80,12 +80,12 @@ export class OrderPaymentLifecycleService {
       dataPatch.acceptanceDeadlineAt = new Date(now.getTime() + ACCEPTANCE_TTL_SECONDS * 1000);
     }
     // Status-guarded conditional update + paired ledger entries, atomic.
-    // Closes the Campay double-webhook race (#172) — the first webhook's
+    // Closes the Stripe double-webhook race (#172) — the first delivery's
     // updateMany matches and writes ledger; the second matches zero rows
     // and the ledger write is skipped entirely (no transaction commits).
-    // Per ADR-0005, PAYMENT_RECEIVED moves money from Campay's float into
+    // Per ADR-0005, PAYMENT_RECEIVED moves money from the Stripe balance into
     // the customer escrow we hold until delivery:
-    //   CAMPAY_FLOAT    : +totalXAF   (debit — money landed)
+    //   STRIPE_BALANCE  : +totalXAF   (debit — money landed)
     //   CUSTOMER_ESCROW : -totalXAF   (credit — we owe it back until delivered)
     const won = await this.prisma.$transaction(async (tx) => {
       const res = await tx.order.updateMany({
@@ -102,10 +102,10 @@ export class OrderPaymentLifecycleService {
           eventType: LedgerEventType.PAYMENT_RECEIVED,
           entries: [
             {
-              account: LedgerAccount.CAMPAY_FLOAT,
+              account: LedgerAccount.STRIPE_BALANCE,
               amountXAF: order.totalXAF,
               orderId: order.id,
-              description: `Campay payment for order ${order.code ?? order.id}`,
+              description: `Stripe payment for order ${order.code ?? order.id}`,
             },
             {
               account: LedgerAccount.CUSTOMER_ESCROW,

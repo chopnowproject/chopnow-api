@@ -28,7 +28,7 @@ describe('LedgerService', () => {
       eventId: 'evt-1',
       eventType: LedgerEventType.PAYMENT_RECEIVED,
       entries: [
-        { account: LedgerAccount.CAMPAY_FLOAT, amountXAF: 2000, orderId: 'order-1' },
+        { account: LedgerAccount.STRIPE_BALANCE, amountXAF: 2000, orderId: 'order-1' },
         { account: LedgerAccount.CUSTOMER_ESCROW, amountXAF: -2000, orderId: 'order-1' },
       ],
     });
@@ -39,7 +39,7 @@ describe('LedgerService', () => {
     expect(payload.data[0]).toMatchObject({
       eventId: 'evt-1',
       eventType: LedgerEventType.PAYMENT_RECEIVED,
-      account: LedgerAccount.CAMPAY_FLOAT,
+      account: LedgerAccount.STRIPE_BALANCE,
       amountXAF: 2000,
     });
   });
@@ -50,7 +50,7 @@ describe('LedgerService', () => {
         eventId: 'evt-2',
         eventType: LedgerEventType.PAYMENT_RECEIVED,
         entries: [
-          { account: LedgerAccount.CAMPAY_FLOAT, amountXAF: 2000, orderId: 'order-2' },
+          { account: LedgerAccount.STRIPE_BALANCE, amountXAF: 2000, orderId: 'order-2' },
           { account: LedgerAccount.CUSTOMER_ESCROW, amountXAF: -1500, orderId: 'order-2' },
         ],
       }),
@@ -67,7 +67,7 @@ describe('LedgerService', () => {
         eventId: 'evt-3',
         eventType: LedgerEventType.PAYMENT_RECEIVED,
         entries: [
-          { account: LedgerAccount.CAMPAY_FLOAT, amountXAF: 0, orderId: 'order-3' },
+          { account: LedgerAccount.STRIPE_BALANCE, amountXAF: 0, orderId: 'order-3' },
           { account: LedgerAccount.CUSTOMER_ESCROW, amountXAF: 0, orderId: 'order-3' },
         ],
       }),
@@ -79,7 +79,7 @@ describe('LedgerService', () => {
       service.recordTransaction({
         eventId: 'evt-4',
         eventType: LedgerEventType.PAYMENT_RECEIVED,
-        entries: [{ account: LedgerAccount.CAMPAY_FLOAT, amountXAF: 1000, orderId: 'order-4' }],
+        entries: [{ account: LedgerAccount.STRIPE_BALANCE, amountXAF: 1000, orderId: 'order-4' }],
       }),
     ).rejects.toBeInstanceOf(ConflictException);
   });
@@ -124,7 +124,7 @@ describe('LedgerService', () => {
         eventId: 'evt-7',
         eventType: LedgerEventType.PAYMENT_RECEIVED,
         entries: [
-          { account: LedgerAccount.CAMPAY_FLOAT, amountXAF: 100.5, orderId: 'order-7' },
+          { account: LedgerAccount.STRIPE_BALANCE, amountXAF: 100.5, orderId: 'order-7' },
           { account: LedgerAccount.CUSTOMER_ESCROW, amountXAF: -100.5, orderId: 'order-7' },
         ],
       }),

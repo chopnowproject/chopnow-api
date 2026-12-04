@@ -110,37 +110,35 @@ export class EnvService {
     return t as { sid: string; authToken: string; whatsappFrom: string; smsFrom: string };
   }
 
-  // --- Campay (Stories 3.3, 3.4, 7.x) ---
-  get campay(): {
-    apiUrl?: string;
-    username?: string;
-    password?: string;
+  // --- Stripe (payments — replaces Campay) ---
+  get stripe(): {
+    secretKey?: string;
+    publishableKey?: string;
     webhookSecret?: string;
-    transfersEnabled?: boolean;
-    refundsEnabled?: boolean;
+    transfersEnabled: boolean;
+    refundsEnabled: boolean;
   } {
     return {
-      apiUrl: this.raw.get<string>('CAMPAY_API_URL'),
-      username: this.raw.get<string>('CAMPAY_USERNAME'),
-      password: this.raw.get<string>('CAMPAY_PASSWORD'),
-      webhookSecret: this.raw.get<string>('CAMPAY_WEBHOOK_SECRET'),
-      // Outbound transfers are blocked on Campay Go-Live + RCCM. Until
-      // then the worker queries PENDING rows but skips the network call
-      // and leaves rows for manual fire via the admin dashboard.
-      transfersEnabled: this.raw.get<string>('CAMPAY_TRANSFERS_ENABLED') === 'true',
-      // Same kill-switch shape for refunds (#90). RefundProcessor logs
-      // awareness but doesn't fire when this is false. Admin can refund
-      // manually via the Campay UI and mark the order REFUNDED through
-      // the admin endpoint.
-      refundsEnabled: this.raw.get<string>('CAMPAY_REFUNDS_ENABLED') === 'true',
+      secretKey: this.raw.get<string>('STRIPE_SECRET_KEY'),
+      publishableKey: this.raw.get<string>('STRIPE_PUBLISHABLE_KEY'),
+      webhookSecret: this.raw.get<string>('STRIPE_WEBHOOK_SECRET'),
+      // Stripe Connect can't pay out to Cameroon MoMo — stays false. The
+      // payout worker queries PENDING rows but skips the network call,
+      // leaving them for manual settlement via the admin dashboard.
+      transfersEnabled: this.raw.get<string>('STRIPE_TRANSFERS_ENABLED') === 'true',
+      // Refunds via Stripe DO work. Defaults true; RefundProcessor fires
+      // stripe.refunds.create when set. Flip false to fall back to manual
+      // Dashboard refunds + the admin mark-REFUNDED endpoint.
+      refundsEnabled: this.raw.get<string>('STRIPE_REFUNDS_ENABLED') !== 'false',
     };
   }
-  requireCampay(): { apiUrl: string; username: string; password: string; webhookSecret: string } {
-    const c = this.campay;
-    if (!c.apiUrl || !c.username || !c.password || !c.webhookSecret) {
-      throw new Error('Campay is not configured — set CAMPAY_* env vars');
+  /** Throws if Stripe isn't configured — call from services that require it. */
+  requireStripe(): { secretKey: string; webhookSecret: string } {
+    const s = this.stripe;
+    if (!s.secretKey || !s.webhookSecret) {
+      throw new Error('Stripe is not configured — set STRIPE_SECRET_KEY + STRIPE_WEBHOOK_SECRET');
     }
-    return c as { apiUrl: string; username: string; password: string; webhookSecret: string };
+    return { secretKey: s.secretKey, webhookSecret: s.webhookSecret };
   }
 
   // --- Web Push / VAPID (Story 1.11) ---

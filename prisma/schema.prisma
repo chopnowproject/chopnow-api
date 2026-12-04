@@ -119,13 +119,16 @@ enum OrderStatus {
 }
 
 enum PaymentMethod {
-  MTN_MOMO
-  ORANGE_MONEY
+  // Stripe dynamic payment methods (card + any wallet enabled in the
+  // Dashboard). We no longer pre-select a method — the Payment Element
+  // surfaces eligible ones at confirm time — but keep the column typed so
+  // reporting can still bucket by broad instrument class.
+  CARD
 }
 
 enum PaymentStatus {
   PENDING // not initiated yet (before /pay call)
-  PROCESSING // Campay USSD prompt sent, awaiting webhook
+  PROCESSING // Stripe PaymentIntent created, awaiting confirmation + webhook
   PAID
   FAILED
   REFUND_PENDING // refund queued (vendor pre-order cancel-after-accept) — Story 3.8 sweeps
@@ -622,11 +625,12 @@ model Order {
   cancelledAt DateTime?
 
   // Refund flow (S3 / #90). Populated by RefundProcessor when it claims
-  // the row (refundInitiatedAt) and again when Campay returns a
-  // reference (refundCampayRef). The Campay webhook eventually flips
-  // paymentStatus REFUND_PENDING → REFUNDED and stamps refundedAt.
+  // the row (refundInitiatedAt) and again when Stripe returns a refund id
+  // (refundStripeRef, e.g. "re_..."). The Stripe charge.refunded webhook
+  // eventually flips paymentStatus REFUND_PENDING → REFUNDED and stamps
+  // refundedAt.
   refundInitiatedAt   DateTime?
-  refundCampayRef     String?   @unique
+  refundStripeRef     String?   @unique
   refundedAt          DateTime?
   refundFailureReason String?
 
@@ -853,7 +857,7 @@ enum LedgerAccount {
   RIDER_PAYABLE // liability — owed to rider for completed deliveries
   PLATFORM_REVENUE // income — commission + delivery margin earned
   PLATFORM_RESERVE // asset — kept on platform for refunds/disputes/penalties
-  CAMPAY_FLOAT // asset — funds Campay holds on our behalf
+  STRIPE_BALANCE // asset — funds held in the Stripe balance on our behalf
   REFUND_PAYABLE // liability — refund owed back to a customer
 }
 
@@ -868,10 +872,10 @@ enum LedgerEventType {
 }
 
 enum PayoutStatus {
-  PENDING // computed, not yet sent to Campay
-  IN_FLIGHT // Campay transfer initiated, awaiting webhook
-  PAID // confirmed paid by Campay
-  FAILED // Campay rejected; ops escalation
+  PENDING // computed, not yet sent to the payout provider
+  IN_FLIGHT // Stripe transfer/payout initiated, awaiting webhook
+  PAID // confirmed paid
+  FAILED // provider rejected; ops escalation
   CANCELLED // admin reversed before in-flight
 }
 
@@ -903,36 +907,38 @@ model LedgerEntry {
   @@map("ledger_entries")
 }
 
-// Campay webhook dedup table (ADR-0005, S3 / chopnow-api#88).
-// Persistence-layer idempotency for Campay callbacks. INSERT-first
-// pattern: the (eventType, reference) unique constraint causes the
-// second webhook for the same Campay reference to fail with a known
-// error, which the dedup service converts into a "not-first" signal.
-// State-mutating logic only runs when we win the insert race.
-enum CampayWebhookEventType {
-  COLLECT // inbound payment status callback (Order)
-  TRANSFER // outbound payout status callback (VendorPayout / RiderPayout)
-  REFUND // refund status callback (S3 #90 future)
+// Stripe webhook dedup table (ADR-0005, S3 / chopnow-api#88).
+// Persistence-layer idempotency for Stripe callbacks. Stripe guarantees a
+// unique `event.id` per event and may re-deliver the same event, so the
+// `eventId` unique constraint is the natural dedup key: the second
+// delivery of the same event fails the insert, which the dedup service
+// converts into a "not-first" signal. State-mutating logic only runs when
+// we win the insert race. Survives process restarts unlike a Redis lock.
+enum StripeWebhookEventType {
+  PAYMENT // payment_intent.* — inbound payment status (Order)
+  REFUND // charge.refunded / refund.updated — refund status (Order)
+  TRANSFER // transfer.*/payout.* — outbound payout status (VendorPayout / RiderPayout)
 }
 
-model CampayWebhookEvent {
+model StripeWebhookEvent {
   id          String                 @id @default(uuid())
-  eventType   CampayWebhookEventType
-  reference   String // Campay reference (or external_reference fallback)
-  // Full webhook body for audit. JSON keeps it queryable without
-  // schema migrations every time Campay adds a field.
+  // Stripe's event id (evt_...). Unique → idempotent delivery handling.
+  eventId     String                 @unique
+  eventType   StripeWebhookEventType
+  // The Stripe object id this event concerns (pi_..., re_..., tr_...).
+  // Used to correlate back to our Order / Payout rows.
+  reference   String
+  // Full event body for audit. JSON keeps it queryable without schema
+  // migrations every time Stripe adds a field.
   payload     Json
   // Short string describing what we did first time around: e.g.
   // "order_paid", "payout_failed", "no_match", "ignored_non_terminal".
   result      String?
   processedAt DateTime               @default(now())
 
-  // The hot path: unique on (eventType, reference) so the second
-  // webhook for the same event becomes a constraint violation, which
-  // CampayWebhookDedupService converts into a no-op.
-  @@unique([eventType, reference])
   @@index([eventType, processedAt])
-  @@map("campay_webhook_events")
+  @@index([reference])
+  @@map("stripe_webhook_events")
 }
 
 enum CashoutRequestStatus {
@@ -985,7 +991,7 @@ model VendorPayout {
   adjustmentsXAF Int          @default(0) // admin manual adjustments (signed)
   netXAF         Int // grossXAF - commissionXAF - penaltyXAF + adjustmentsXAF
   momoPhone      String
-  campayRef      String?      @unique
+  stripeTransferId String?    @unique
   status         PayoutStatus @default(PENDING)
   failureReason  String?
   scheduledFor   DateTime // when the cron picked it up OR request time
@@ -1012,7 +1018,7 @@ model RiderPayout {
   adjustmentsXAF Int          @default(0)
   netXAF         Int // grossXAF + adjustmentsXAF (no commission — rider earns share directly)
   momoPhone      String
-  campayRef      String?      @unique
+  stripeTransferId String?    @unique
   status         PayoutStatus @default(PENDING)
   failureReason  String?
   scheduledFor   DateTime

@@ -2,20 +2,20 @@ import { Injectable } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { PayoutStatus } from '@prisma/client';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
-import { CampayService } from '../../infra/campay/campay.service';
+import { StripeService } from '../../infra/stripe/stripe.service';
 import { EnvService } from '../../infra/config/env.service';
 import { PrismaService } from '../../infra/prisma/prisma.service';
 
 // Per ADR-0005 §S3 / chopnow-api#216. Drains PENDING VendorPayout +
-// RiderPayout rows, fires the actual Campay outbound transfer, and
+// RiderPayout rows, fires the actual Stripe outbound transfer, and
 // transitions them to IN_FLIGHT. The webhook handler at
-// POST /webhooks/campay/transfer flips IN_FLIGHT → PAID once Campay
+// POST /webhooks/campay/transfer flips IN_FLIGHT → PAID once Stripe
 // confirms.
 //
-// Behaviour under `CAMPAY_TRANSFERS_ENABLED=false` (default): the worker
+// Behaviour under `STRIPE_TRANSFERS_ENABLED=false` (default): the worker
 // runs but skips the network call — rows stay PENDING for manual fire
-// in the Campay UI. This is the pilot-scale operational mode until
-// Campay Go-Live + RCCM lands (#181).
+// in the Stripe UI. This is the pilot-scale operational mode until
+// Stripe Go-Live + RCCM lands (#181).
 
 const MAX_PAYOUTS_PER_RUN = 25;
 
@@ -24,14 +24,14 @@ export class PayoutTransferWorker {
   constructor(
     @InjectPinoLogger(PayoutTransferWorker.name) private readonly logger: PinoLogger,
     private readonly prisma: PrismaService,
-    private readonly campay: CampayService,
+    private readonly stripe: StripeService,
     private readonly env: EnvService,
   ) {}
 
   @Cron(CronExpression.EVERY_5_MINUTES)
   async sweepPendingTransfers(): Promise<void> {
     const startedAt = new Date();
-    const transfersEnabled = this.env.campay.transfersEnabled === true;
+    const transfersEnabled = this.env.stripe.transfersEnabled === true;
 
     let attempted = 0;
     let initiated = 0;
@@ -40,19 +40,19 @@ export class PayoutTransferWorker {
     let failedCount = 0;
     let raceLostCount = 0;
 
-    // S3 #89: fetch the Campay platform float once per tick. We deduct
+    // S3 #89: fetch the Stripe balance once per tick. We deduct
     // each successfully-initiated transfer from a local "remaining"
-    // counter so we don't overcommit within the same tick. If Campay
+    // counter so we don't overcommit within the same tick. If Stripe
     // /balance/ fails, we skip the whole sweep (the next tick retries)
     // — it's safer to be late on payouts than to misjudge available
     // float and bounce transfers.
     let remainingBalanceXAF: number | null = null;
     if (transfersEnabled) {
       try {
-        remainingBalanceXAF = await this.campay.getBalance();
+        remainingBalanceXAF = await this.stripe.getBalance();
         this.logger.info(
           { event: 'payout_transfer_balance_fetched', balanceXAF: remainingBalanceXAF },
-          'Campay platform balance fetched for transfer sweep',
+          'Stripe balance fetched for transfer sweep',
         );
       } catch (err) {
         this.logger.error(
@@ -60,7 +60,7 @@ export class PayoutTransferWorker {
             event: 'payout_transfer_balance_fetch_failed',
             error: err instanceof Error ? err.message : String(err),
           },
-          'Campay balance fetch failed — skipping transfer sweep entirely',
+          'Stripe balance fetch failed — skipping transfer sweep entirely',
         );
         return;
       }
@@ -86,7 +86,7 @@ export class PayoutTransferWorker {
             netXAF: p.netXAF,
             remainingBalanceXAF,
           },
-          'payout skipped — insufficient Campay platform balance',
+          'payout skipped — insufficient Stripe balance',
         );
         continue;
       }
@@ -117,7 +117,7 @@ export class PayoutTransferWorker {
             netXAF: p.netXAF,
             remainingBalanceXAF,
           },
-          'payout skipped — insufficient Campay platform balance',
+          'payout skipped — insufficient Stripe balance',
         );
         continue;
       }
@@ -168,7 +168,10 @@ export class PayoutTransferWorker {
           data: { status: PayoutStatus.IN_FLIGHT, sentAt: new Date() },
         }),
       onReference: (ref) =>
-        this.prisma.vendorPayout.update({ where: { id: payoutId }, data: { campayRef: ref } }),
+        this.prisma.vendorPayout.update({
+          where: { id: payoutId },
+          data: { stripeTransferId: ref },
+        }),
       onFail: (reason) =>
         this.prisma.vendorPayout.update({
           where: { id: payoutId },
@@ -197,7 +200,10 @@ export class PayoutTransferWorker {
           data: { status: PayoutStatus.IN_FLIGHT, sentAt: new Date() },
         }),
       onReference: (ref) =>
-        this.prisma.riderPayout.update({ where: { id: payoutId }, data: { campayRef: ref } }),
+        this.prisma.riderPayout.update({
+          where: { id: payoutId },
+          data: { stripeTransferId: ref },
+        }),
       onFail: (reason) =>
         this.prisma.riderPayout.update({
           where: { id: payoutId },
@@ -220,7 +226,7 @@ export class PayoutTransferWorker {
   }): Promise<'initiated' | 'skipped_manual' | 'failed' | 'race_lost'> {
     if (!args.transfersEnabled) {
       // Skip without locking — leave the row PENDING for manual fire
-      // in the Campay UI. Admin then flips it via the admin endpoint.
+      // in the Stripe UI. Admin then flips it via the admin endpoint.
       // (Logged once per worker tick; this is the operational signal
       // that the worker is awake but in manual mode.)
       this.logger.info(
@@ -230,7 +236,7 @@ export class PayoutTransferWorker {
           payoutId: args.payoutId,
           netXAF: args.netXAF,
         },
-        'payout transfer skipped — CAMPAY_TRANSFERS_ENABLED=false (manual fire mode)',
+        'payout transfer skipped — STRIPE_TRANSFERS_ENABLED=false (manual fire mode)',
       );
       return 'skipped_manual';
     }
@@ -243,20 +249,24 @@ export class PayoutTransferWorker {
     }
 
     try {
-      const result = await this.campay.initiateTransfer({
+      const result = await this.stripe.createTransfer({
+        // destinationAccountId would be a Stripe connected-account id (acct_...).
+        // Cameroon vendors/riders have none; this path only runs when
+        // STRIPE_TRANSFERS_ENABLED=true (off for the pilot). momoPhone is a
+        // placeholder so the call shape is right for a future Connect market.
         amountXAF: args.netXAF,
-        toPhone: args.momoPhone,
+        destinationAccountId: args.momoPhone,
+        payoutId: args.payoutId,
         description: args.description,
-        externalReference: args.externalReference,
       });
-      await args.onReference(result.reference);
+      await args.onReference(result.transferId);
       this.logger.info(
         {
           event: 'payout_transfer_initiated',
           kind: args.kind,
           payoutId: args.payoutId,
           netXAF: args.netXAF,
-          campayRef: result.reference,
+          stripeTransferId: result.transferId,
         },
         'payout transfer initiated — IN_FLIGHT, awaiting webhook',
       );
@@ -265,7 +275,7 @@ export class PayoutTransferWorker {
       const reason = err instanceof Error ? err.message : String(err);
       await args.onFail(reason).catch(() => {
         // If the row update itself fails, we still want to log the
-        // original Campay failure — better to leave the row in
+        // original Stripe failure — better to leave the row in
         // IN_FLIGHT than to throw the wrong error here.
       });
       this.logger.error(

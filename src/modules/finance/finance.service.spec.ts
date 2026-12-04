@@ -3,7 +3,6 @@ import { NotFoundException } from '@nestjs/common';
 import { RiderVehicleType, VendorStatus, VendorType } from '@prisma/client';
 import { PrismaService } from '../../infra/prisma/prisma.service';
 import { pinoLoggerProvider } from '../../shared/testing/pino-mock';
-import { CampayWebhookDedupService } from '../../infra/campay/campay-webhook-dedup.service';
 import { FinanceService } from './finance.service';
 import { LedgerService } from './ledger.service';
 
@@ -94,13 +93,6 @@ describe('FinanceService', () => {
         FinanceService,
         { provide: PrismaService, useValue: prisma },
         { provide: LedgerService, useValue: ledger },
-        {
-          provide: CampayWebhookDedupService,
-          useValue: {
-            markProcessed: jest.fn().mockResolvedValue({ isFirst: true, existingResult: null }),
-            recordResult: jest.fn().mockResolvedValue(undefined),
-          },
-        },
         pinoLoggerProvider(FinanceService.name),
       ],
     }).compile();
@@ -600,7 +592,7 @@ describe('FinanceService', () => {
       expect(input.eventType).toBe('VENDOR_PAYOUT');
       expect(input.entries).toEqual([
         expect.objectContaining({ account: 'VENDOR_PAYABLE', amountXAF: 3000 }),
-        expect.objectContaining({ account: 'CAMPAY_FLOAT', amountXAF: -3000 }),
+        expect.objectContaining({ account: 'STRIPE_BALANCE', amountXAF: -3000 }),
       ]);
       // Request is marked APPROVED with the new payoutId
       expect(prisma.vendorCashoutRequest.update).toHaveBeenCalledWith(
@@ -650,78 +642,41 @@ describe('FinanceService', () => {
     });
   });
 
-  describe('handleTransferWebhook (#216)', () => {
-    it('short-circuits without state changes when the dedup table reports the webhook as a duplicate (#88)', async () => {
-      // Force the dedup service to claim it's a dup
-      const dedupMock = (
-        service as unknown as {
-          dedup: { markProcessed: jest.Mock };
-        }
-      ).dedup;
-      dedupMock.markProcessed.mockResolvedValueOnce({
-        isFirst: false,
-        existingResult: 'vendor_paid',
-      });
+  describe('onStripeTransferEvent (#216)', () => {
+    // Build a minimal Stripe transfer event. Dedup is handled centrally by
+    // PaymentsService before this listener runs, so there's no dedup here.
+    const transferEvent = (type: string, id = 'tr_1') =>
+      ({ id: 'evt_1', type, data: { object: { id } } }) as never;
 
-      await service.handleTransferWebhook({
-        status: 'SUCCESSFUL',
-        reference: 'campay-tx-dup',
-      });
-
-      expect(prisma.vendorPayout.findUnique).not.toHaveBeenCalled();
-      expect(prisma.riderPayout.findUnique).not.toHaveBeenCalled();
-      expect(prisma.vendorPayout.updateMany).not.toHaveBeenCalled();
-    });
-
-    it('flips IN_FLIGHT → PAID on SUCCESSFUL when the campayRef matches a vendor payout', async () => {
-      prisma.vendorPayout.findUnique.mockResolvedValueOnce({
-        id: 'vp-1',
-        status: 'IN_FLIGHT',
-      });
+    it('flips IN_FLIGHT → PAID on transfer.created when the stripeTransferId matches a vendor payout', async () => {
+      prisma.vendorPayout.findUnique.mockResolvedValueOnce({ id: 'vp-1', status: 'IN_FLIGHT' });
       prisma.vendorPayout.updateMany.mockResolvedValueOnce({ count: 1 });
 
-      const result = await service.handleTransferWebhook({
-        status: 'SUCCESSFUL',
-        reference: 'campay-tx-1',
-      });
+      await service.onStripeTransferEvent({ event: transferEvent('transfer.created') });
 
-      expect(result).toEqual({ received: true });
       expect(prisma.vendorPayout.updateMany).toHaveBeenCalledWith({
         where: { id: 'vp-1', status: 'IN_FLIGHT' },
         data: { status: 'PAID', paidAt: expect.any(Date) },
       });
     });
 
-    it('flips IN_FLIGHT → FAILED on FAILED with failure_reason captured', async () => {
-      prisma.vendorPayout.findUnique.mockResolvedValueOnce({
-        id: 'vp-1',
-        status: 'IN_FLIGHT',
-      });
+    it('flips IN_FLIGHT → FAILED on transfer.reversed', async () => {
+      prisma.vendorPayout.findUnique.mockResolvedValueOnce({ id: 'vp-1', status: 'IN_FLIGHT' });
 
-      await service.handleTransferWebhook({
-        status: 'FAILED',
-        reference: 'campay-tx-1',
-        failure_reason: 'recipient_not_found',
-      });
+      await service.onStripeTransferEvent({ event: transferEvent('transfer.reversed') });
 
       expect(prisma.vendorPayout.updateMany).toHaveBeenCalledWith({
         where: { id: 'vp-1', status: 'IN_FLIGHT' },
-        data: { status: 'FAILED', failureReason: 'recipient_not_found' },
+        data: { status: 'FAILED', failureReason: 'stripe_transfer_reversed' },
       });
     });
 
     it('falls back to rider payout when no vendor matches', async () => {
       prisma.vendorPayout.findUnique.mockResolvedValueOnce(null);
-      prisma.riderPayout.findUnique.mockResolvedValueOnce({
-        id: 'rp-1',
-        status: 'IN_FLIGHT',
-      });
+      prisma.riderPayout.findUnique.mockResolvedValueOnce({ id: 'rp-1', status: 'IN_FLIGHT' });
       prisma.riderPayout.updateMany.mockResolvedValueOnce({ count: 1 });
 
-      await service.handleTransferWebhook({
-        status: 'SUCCESSFUL',
-        reference: 'campay-tx-1',
-      });
+      await service.onStripeTransferEvent({ event: transferEvent('transfer.created') });
 
       expect(prisma.riderPayout.updateMany).toHaveBeenCalledWith({
         where: { id: 'rp-1', status: 'IN_FLIGHT' },
@@ -729,39 +684,34 @@ describe('FinanceService', () => {
       });
     });
 
-    it('is idempotent — second webhook with same reference matches a non-IN_FLIGHT row and is a no-op', async () => {
-      prisma.vendorPayout.findUnique.mockResolvedValueOnce({
-        id: 'vp-1',
-        status: 'PAID', // already paid by first webhook
-      });
+    it('is idempotent — a non-IN_FLIGHT row is a no-op', async () => {
+      prisma.vendorPayout.findUnique.mockResolvedValueOnce({ id: 'vp-1', status: 'PAID' });
 
-      await service.handleTransferWebhook({
-        status: 'SUCCESSFUL',
-        reference: 'campay-tx-1',
-      });
+      await service.onStripeTransferEvent({ event: transferEvent('transfer.created') });
 
       expect(prisma.vendorPayout.updateMany).not.toHaveBeenCalled();
       expect(prisma.riderPayout.updateMany).not.toHaveBeenCalled();
     });
 
-    it('ignores non-terminal statuses (PENDING) — Campay will call again', async () => {
-      await service.handleTransferWebhook({
-        status: 'PENDING',
-        reference: 'campay-tx-1',
-      });
+    it('ignores non-terminal transfer event types', async () => {
+      await service.onStripeTransferEvent({ event: transferEvent('transfer.updated') });
       expect(prisma.vendorPayout.findUnique).not.toHaveBeenCalled();
       expect(prisma.riderPayout.findUnique).not.toHaveBeenCalled();
     });
-
-    it('handles missing reference gracefully — logs + ack', async () => {
-      const result = await service.handleTransferWebhook({ status: 'SUCCESSFUL' });
-      expect(result).toEqual({ received: true });
-      expect(prisma.vendorPayout.findUnique).not.toHaveBeenCalled();
-    });
   });
 
-  describe('handleRefundWebhook (#90)', () => {
-    it('flips REFUND_PENDING → REFUNDED on SUCCESSFUL + writes the settle ledger pair', async () => {
+  describe('onStripeRefundEvent (#90)', () => {
+    // refund.updated carries the Refund directly; charge.refunded embeds it.
+    const refundEvent = (status: string, id = 're_1') =>
+      ({ id: 'evt_1', type: 'refund.updated', data: { object: { id, status } } }) as never;
+    const chargeRefundedEvent = (status: string, id = 're_1') =>
+      ({
+        id: 'evt_1',
+        type: 'charge.refunded',
+        data: { object: { id: 'ch_1', refunds: { data: [{ id, status }] } } },
+      }) as never;
+
+    it('flips REFUND_PENDING → REFUNDED on a succeeded refund + writes the settle ledger pair', async () => {
       prisma.order.findUnique.mockResolvedValueOnce({
         id: 'o-1',
         code: 'TC-1',
@@ -770,10 +720,7 @@ describe('FinanceService', () => {
       });
       prisma.order.updateMany.mockResolvedValueOnce({ count: 1 });
 
-      await service.handleRefundWebhook({
-        status: 'SUCCESSFUL',
-        reference: 'campay-refund-1',
-      });
+      await service.onStripeRefundEvent({ event: refundEvent('succeeded') });
 
       expect(prisma.order.updateMany).toHaveBeenCalledWith({
         where: { id: 'o-1', paymentStatus: 'REFUND_PENDING' },
@@ -785,11 +732,28 @@ describe('FinanceService', () => {
       expect(input.eventType).toBe('REFUND_ISSUED');
       expect(input.entries).toEqual([
         expect.objectContaining({ account: 'REFUND_PAYABLE', amountXAF: 4900, orderId: 'o-1' }),
-        expect.objectContaining({ account: 'CAMPAY_FLOAT', amountXAF: -4900, orderId: 'o-1' }),
+        expect.objectContaining({ account: 'STRIPE_BALANCE', amountXAF: -4900, orderId: 'o-1' }),
       ]);
     });
 
-    it('on FAILED: clears refundCampayRef + refundInitiatedAt and captures failureReason — leaves REFUND_PENDING for retry', async () => {
+    it('extracts the refund from a charge.refunded event too', async () => {
+      prisma.order.findUnique.mockResolvedValueOnce({
+        id: 'o-1',
+        code: 'TC-1',
+        totalXAF: 4900,
+        paymentStatus: 'REFUND_PENDING',
+      });
+      prisma.order.updateMany.mockResolvedValueOnce({ count: 1 });
+
+      await service.onStripeRefundEvent({ event: chargeRefundedEvent('succeeded') });
+
+      expect(prisma.order.findUnique).toHaveBeenCalledWith({
+        where: { refundStripeRef: 're_1' },
+        select: expect.any(Object),
+      });
+    });
+
+    it('on a failed refund: clears refundStripeRef + refundInitiatedAt, leaves REFUND_PENDING for retry', async () => {
       prisma.order.findUnique.mockResolvedValueOnce({
         id: 'o-1',
         code: 'TC-1',
@@ -797,64 +761,35 @@ describe('FinanceService', () => {
         paymentStatus: 'REFUND_PENDING',
       });
 
-      await service.handleRefundWebhook({
-        status: 'FAILED',
-        reference: 'campay-refund-1',
-        failure_reason: 'recipient_not_found',
-      });
+      await service.onStripeRefundEvent({ event: refundEvent('failed') });
 
       expect(prisma.order.update).toHaveBeenCalledWith({
         where: { id: 'o-1' },
         data: {
-          refundCampayRef: null,
+          refundStripeRef: null,
           refundInitiatedAt: null,
-          refundFailureReason: 'recipient_not_found',
+          refundFailureReason: 'stripe_reported_failure',
         },
       });
-      // No status change, no ledger write
       expect(prisma.order.updateMany).not.toHaveBeenCalled();
       expect(ledger.recordTransaction).not.toHaveBeenCalled();
     });
 
-    it('short-circuits on dedup hit (second webhook for the same reference)', async () => {
-      const dedupMock = (service as unknown as { dedup: { markProcessed: jest.Mock } }).dedup;
-      dedupMock.markProcessed.mockResolvedValueOnce({
-        isFirst: false,
-        existingResult: 'refunded',
-      });
-
-      await service.handleRefundWebhook({
-        status: 'SUCCESSFUL',
-        reference: 'campay-refund-dup',
-      });
-
-      expect(prisma.order.findUnique).not.toHaveBeenCalled();
-      expect(prisma.order.updateMany).not.toHaveBeenCalled();
-      expect(ledger.recordTransaction).not.toHaveBeenCalled();
-    });
-
-    it('ignores non-terminal status (PENDING)', async () => {
-      await service.handleRefundWebhook({
-        status: 'PENDING',
-        reference: 'campay-refund-1',
-      });
+    it('ignores non-terminal refund status (pending)', async () => {
+      await service.onStripeRefundEvent({ event: refundEvent('pending') });
       expect(prisma.order.findUnique).not.toHaveBeenCalled();
     });
 
-    it('logs + acks an unknown reference (no matching order)', async () => {
+    it('logs + no-ops an unknown refund id (no matching order)', async () => {
       prisma.order.findUnique.mockResolvedValueOnce(null);
 
-      const result = await service.handleRefundWebhook({
-        status: 'SUCCESSFUL',
-        reference: 'campay-refund-orphan',
-      });
+      await service.onStripeRefundEvent({ event: refundEvent('succeeded', 're_orphan') });
 
-      expect(result).toEqual({ received: true });
       expect(prisma.order.updateMany).not.toHaveBeenCalled();
       expect(ledger.recordTransaction).not.toHaveBeenCalled();
     });
 
-    it('handles status mismatch (order already REFUNDED) — duplicate webhook, no-op', async () => {
+    it('handles status mismatch (order already REFUNDED) — duplicate, no-op', async () => {
       prisma.order.findUnique.mockResolvedValueOnce({
         id: 'o-1',
         code: 'TC-1',
@@ -862,10 +797,7 @@ describe('FinanceService', () => {
         paymentStatus: 'REFUNDED',
       });
 
-      await service.handleRefundWebhook({
-        status: 'SUCCESSFUL',
-        reference: 'campay-refund-1',
-      });
+      await service.onStripeRefundEvent({ event: refundEvent('succeeded') });
 
       expect(prisma.order.updateMany).not.toHaveBeenCalled();
       expect(ledger.recordTransaction).not.toHaveBeenCalled();
@@ -873,13 +805,13 @@ describe('FinanceService', () => {
   });
 
   describe('admin payout remediation (#85)', () => {
-    it('retryVendorPayout flips FAILED → PENDING + clears campayRef + sentAt + failureReason', async () => {
+    it('retryVendorPayout flips FAILED → PENDING + clears stripeTransferId + sentAt + failureReason', async () => {
       prisma.vendorPayout.updateMany.mockResolvedValueOnce({ count: 1 });
       const r = await service.retryVendorPayout('vp-1', 'admin-1');
       expect(r).toEqual({ status: 'PENDING' });
       expect(prisma.vendorPayout.updateMany).toHaveBeenCalledWith({
         where: { id: 'vp-1', status: 'FAILED' },
-        data: { status: 'PENDING', failureReason: null, sentAt: null, campayRef: null },
+        data: { status: 'PENDING', failureReason: null, sentAt: null, stripeTransferId: null },
       });
     });
 
@@ -890,20 +822,20 @@ describe('FinanceService', () => {
       });
     });
 
-    it('manualMarkVendorPayoutPaid flips any non-terminal status → PAID with admin campayRef', async () => {
+    it('manualMarkVendorPayoutPaid flips any non-terminal status → PAID with admin stripeTransferId', async () => {
       prisma.vendorPayout.updateMany.mockResolvedValueOnce({ count: 1 });
       const r = await service.manualMarkVendorPayoutPaid(
         'vp-1',
-        'manual-campay-ref-xyz',
+        'manual-stripe-tr-xyz',
         'admin-1',
-        'Fired in Campay UI',
+        'Fired in Stripe Dashboard',
       );
       expect(r).toEqual({ status: 'PAID' });
       const args = prisma.vendorPayout.updateMany.mock.calls[0][0];
       expect(args.where.status).toEqual({ in: ['PENDING', 'IN_FLIGHT', 'FAILED'] });
       expect(args.data).toMatchObject({
         status: 'PAID',
-        campayRef: 'manual-campay-ref-xyz',
+        stripeTransferId: 'manual-stripe-tr-xyz',
         failureReason: expect.stringContaining('MANUAL_PAID'),
       });
     });

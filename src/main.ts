@@ -19,7 +19,10 @@ import { EnvService } from './infra/config/env.service';
 import { OpenApiDocStore } from './infra/openapi/openapi-doc.store';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, { bufferLogs: true });
+  // rawBody: true preserves the exact request bytes on `req.rawBody` — the
+  // Stripe webhook controller needs them for signature verification (a parsed
+  // + re-serialised JSON body would not match the signature).
+  const app = await NestFactory.create(AppModule, { bufferLogs: true, rawBody: true });
 
   if (sentryEnabled) {
     // One-line confirmation at boot — useful for confirming the DSN

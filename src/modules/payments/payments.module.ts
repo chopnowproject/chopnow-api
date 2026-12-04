@@ -1,29 +1,25 @@
 import { Module } from '@nestjs/common';
-import { CampayModule } from '../../infra/campay/campay.module';
-import { CampayWebhookController } from './campay-webhook.controller';
-import { CampayWebhookGuard } from './guards/campay-webhook.guard';
+import { StripeModule } from '../../infra/stripe/stripe.module';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
+import { StripeWebhookController } from './stripe-webhook.controller';
 
 /**
- * Epic 3 + 7 — Paiements & encaissements.
+ * Epic 3 + 7 — Paiements & encaissements (Stripe).
  *
- * Story 3.3 ✅ — MTN MoMo via Campay (USSD collect + webhook)
- * Story 3.4 ✅ — Orange Money via Campay (same flow, different provider)
- * Story 3.5 ✅ — Cash on delivery (no payment call; order stays PENDING
- *                until vendor accept)
- * Story 3.14 ✅ — Idempotency: Redis lock on /pay + webhook + Order
- *                 .paymentReference @unique
+ * Collection: POST /orders/:id/pay creates a Stripe PaymentIntent; the PWA's
+ * Payment Element confirms it; payment_intent.succeeded → order CONFIRMED.
  *
- * Deferred:
- *   - Story 7.10 refunds (Campay reverse-collect)
- *   - Story 7.12 circuit breaker / degraded mode
- *   - Webhook IP allowlist at nginx (Hetzner prod box)
+ * One webhook endpoint (/webhooks/stripe) receives all events; refund +
+ * payout events are fanned out to the finance module via domain events.
+ *
+ * Idempotency: Redis lock on /pay + Stripe event.id dedup table +
+ * Order.paymentReference @unique + status-guarded ledger write.
  */
 @Module({
-  imports: [CampayModule],
-  controllers: [PaymentsController, CampayWebhookController],
-  providers: [PaymentsService, CampayWebhookGuard],
-  exports: [PaymentsService, CampayWebhookGuard],
+  imports: [StripeModule],
+  controllers: [PaymentsController, StripeWebhookController],
+  providers: [PaymentsService],
+  exports: [PaymentsService],
 })
 export class PaymentsModule {}

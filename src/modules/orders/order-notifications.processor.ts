@@ -89,8 +89,7 @@ export class OrderNotificationsProcessor extends WorkerHost {
     }
 
     const itemCount = order.items.reduce((sum, i) => sum + i.quantity, 0);
-    const paymentLabel =
-      order.paymentMethod === 'ORANGE_MONEY' ? 'Payé via Orange Money' : 'Payé via MTN MoMo';
+    const paymentLabel = 'Payé par carte';
     const totalLabel = `${order.totalXAF.toLocaleString('fr-FR')} FCFA`;
 
     const pushResult = await this.webPush.sendToUser(order.vendor.userId, {

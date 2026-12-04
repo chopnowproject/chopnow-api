@@ -1,16 +1,16 @@
 import { Injectable } from '@nestjs/common';
 import { InjectPinoLogger, PinoLogger } from 'nestjs-pino';
 
-// Per ADR-0005 §S3 / chopnow-api#92. Circuit breaker around CampayService
-// outbound calls — when Campay is degraded (5 consecutive failures across
-// any method), we OPEN the breaker and fail-fast for OPEN_DURATION_MS.
-// This stops worker crons from hammering a dead aggregator and surfacing
-// hundreds of false-positive FAILED payouts.
+// Per ADR-0005 §S3 / chopnow-api#92. Circuit breaker around StripeService
+// outbound calls — when Stripe is unreachable/degraded (5 consecutive
+// failures across any method), we OPEN the breaker and fail-fast for
+// OPEN_DURATION_MS. This stops worker crons from hammering a dead API and
+// surfacing hundreds of false-positive FAILED payouts.
 //
 // State machine:
 //   CLOSED   — normal. Each call goes through; failures increment a
 //              counter, success resets it. Threshold trip → OPEN.
-//   OPEN     — any wrapped call throws `campay_circuit_open` immediately.
+//   OPEN     — any wrapped call throws `stripe_circuit_open` immediately.
 //              After OPEN_DURATION_MS the next call auto-promotes to
 //              HALF_OPEN as a probe.
 //   HALF_OPEN — one trial call allowed; success → CLOSED, failure → OPEN.
@@ -24,15 +24,15 @@ const OPEN_DURATION_MS = 60_000; // 60s — auto-probe roughly twice between cro
 
 export type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
 
-export class CampayCircuitOpenError extends Error {
-  readonly code = 'campay_circuit_open';
+export class StripeCircuitOpenError extends Error {
+  readonly code = 'stripe_circuit_open';
   constructor() {
-    super('Campay circuit is OPEN — too many consecutive failures');
+    super('Stripe circuit is OPEN — too many consecutive failures');
   }
 }
 
 @Injectable()
-export class CampayCircuitBreakerService {
+export class StripeCircuitBreakerService {
   private state: CircuitState = 'CLOSED';
   private consecutiveFailures = 0;
   private openedAt = 0;
@@ -46,10 +46,10 @@ export class CampayCircuitBreakerService {
   }
 
   constructor(
-    @InjectPinoLogger(CampayCircuitBreakerService.name) private readonly logger: PinoLogger,
+    @InjectPinoLogger(StripeCircuitBreakerService.name) private readonly logger: PinoLogger,
   ) {}
 
-  // Wraps a Campay call. The caller passes (operationName, fn). The
+  // Wraps a Stripe call. The caller passes (operationName, fn). The
   // breaker fails-fast when OPEN, transitions through HALF_OPEN on the
   // first call after the cool-down window, then closes on success.
   async wrap<T>(operation: string, fn: () => Promise<T>): Promise<T> {
@@ -57,16 +57,16 @@ export class CampayCircuitBreakerService {
     if (this.state === 'OPEN') {
       if (Date.now() - this.openedAt < OPEN_DURATION_MS) {
         this.logger.warn(
-          { event: 'campay_circuit_open_rejected', operation },
-          'Campay circuit OPEN — fail-fast',
+          { event: 'stripe_circuit_open_rejected', operation },
+          'Stripe circuit OPEN — fail-fast',
         );
-        throw new CampayCircuitOpenError();
+        throw new StripeCircuitOpenError();
       }
       // Cool-down elapsed — promote to HALF_OPEN for a probe.
       this.state = 'HALF_OPEN';
       this.logger.info(
-        { event: 'campay_circuit_half_open', operation },
-        'Campay circuit HALF_OPEN — trying probe call',
+        { event: 'stripe_circuit_half_open', operation },
+        'Stripe circuit HALF_OPEN — trying probe call',
       );
     }
 
@@ -83,8 +83,8 @@ export class CampayCircuitBreakerService {
   private onSuccess(operation: string): void {
     if (this.state === 'HALF_OPEN') {
       this.logger.info(
-        { event: 'campay_circuit_closed', operation },
-        'Campay circuit CLOSED — probe succeeded',
+        { event: 'stripe_circuit_closed', operation },
+        'Stripe circuit CLOSED — probe succeeded',
       );
     }
     this.state = 'CLOSED';
@@ -99,11 +99,11 @@ export class CampayCircuitBreakerService {
       this.openedAt = Date.now();
       this.logger.error(
         {
-          event: 'campay_circuit_reopened',
+          event: 'stripe_circuit_reopened',
           operation,
           error: err instanceof Error ? err.message : String(err),
         },
-        'Campay circuit re-OPENED — probe failed',
+        'Stripe circuit re-OPENED — probe failed',
       );
       return;
     }
@@ -113,12 +113,12 @@ export class CampayCircuitBreakerService {
       this.openedAt = Date.now();
       this.logger.error(
         {
-          event: 'campay_circuit_opened',
+          event: 'stripe_circuit_opened',
           operation,
           consecutiveFailures: this.consecutiveFailures,
           error: err instanceof Error ? err.message : String(err),
         },
-        'Campay circuit OPENED — threshold reached',
+        'Stripe circuit OPENED — threshold reached',
       );
     }
   }

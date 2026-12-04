@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, VendorStatus, VendorType } from '@prisma/client';
 import { PrismaService } from '../../infra/prisma/prisma.service';
 import { computeDeliveryFeeXAF } from '../../shared/pricing/delivery-fee.util';
@@ -18,6 +18,44 @@ const DEFAULT_PREP_MINUTES = 20;
 // section breaks.
 const PLAN_1_RADIUS_KM = 2;
 const PLAN_2_RADIUS_KM = 5;
+
+// Default + hard cap on how many vendors one catalogue page returns. The
+// consumer PWA pages through with keyset pagination (distance cursor), so a
+// modest default keeps the first paint light; the cap stops a hand-crafted
+// `?limit=` from fetching the whole city in one query.
+const DEFAULT_PAGE_SIZE = 20;
+const MAX_PAGE_SIZE = 50;
+
+/**
+ * Keyset cursor — the (distance, id) of the last vendor on the previous page.
+ * Distance alone isn't unique (two vendors can be equidistant), so `id` is the
+ * tiebreaker that makes the ORDER BY — and therefore the cursor — total.
+ */
+interface BrowseCursor {
+  d: number;
+  id: string;
+}
+
+function encodeCursor(cursor: BrowseCursor): string {
+  return Buffer.from(JSON.stringify(cursor)).toString('base64url');
+}
+
+function decodeCursor(raw: string): BrowseCursor {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof (parsed as BrowseCursor).d === 'number' &&
+      typeof (parsed as BrowseCursor).id === 'string'
+    ) {
+      return parsed as BrowseCursor;
+    }
+  } catch {
+    // fall through to the 400 below
+  }
+  throw new BadRequestException('invalid_cursor');
+}
 
 /** Output card — what the consumer sees BEFORE clicking a vendor. */
 export interface VendorCard {
@@ -55,10 +93,14 @@ export class BrowseService {
     private readonly availability: AvailabilityService,
   ) {}
 
-  async browse(dto: BrowseCatalogueDto): Promise<{ vendors: VendorCard[] }> {
+  async browse(
+    dto: BrowseCatalogueDto,
+  ): Promise<{ vendors: VendorCard[]; nextCursor: string | null }> {
     const radiusKm = dto.radiusKm ?? 10;
     const radiusMeters = radiusKm * 1000;
     const q = dto.q?.trim();
+    const limit = Math.min(dto.limit ?? DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+    const cursor = dto.cursor ? decodeCursor(dto.cursor) : null;
 
     // Optional free-text filter — matches vendor name/badge OR any
     // available menu item name, so searching a dish (e.g. "Ndolé") surfaces
@@ -76,38 +118,63 @@ export class BrowseService {
         )`
       : Prisma.empty;
 
+    // Keyset predicate — "strictly after" the cursor in (distance, id) order.
+    // Lives in the OUTER query because it references the computed `distance_m`
+    // alias, which a WHERE on the same SELECT level can't see.
+    const keysetFilter = cursor
+      ? Prisma.sql`WHERE t.distance_m > ${cursor.d}
+          OR (t.distance_m = ${cursor.d} AND t.id > ${cursor.id})`
+      : Prisma.empty;
+
+    // Fetch one extra row (`limit + 1`) as a lookahead: if it comes back, there
+    // IS a next page and we mint a cursor; we never return the extra row.
+    const take = limit + 1;
+
     // Raw query — Vendor.location is `Unsupported("geography(Point, 4326)")`
     // so Prisma can't read or filter on it. ST_DWithin uses the GIST index;
-    // ST_Distance returns meters because both operands are `geography`.
+    // ST_Distance returns meters because both operands are `geography`. The
+    // inner SELECT computes distance once; the outer applies the keyset cursor
+    // and the stable (distance, id) ordering.
     const rows = await this.prisma.$queryRaw<VendorRow[]>`
-      SELECT
-        v.id,
-        v.name,
-        v.type,
-        v.badge,
-        v.quartier,
-        v."profilePhotoUrl" AS profile_photo_url,
-        v.description,
-        v."isOpen" AS is_open,
-        v.hours,
-        ST_Distance(
-          v.location,
-          ST_SetSRID(ST_MakePoint(${dto.lng}, ${dto.lat}), 4326)::geography
-        ) AS distance_m
-      FROM vendors v
-      WHERE v.status = ${VendorStatus.ACTIVE}::"VendorStatus"
-        AND v."isOpen" = true
-        AND ST_DWithin(
-          v.location,
-          ST_SetSRID(ST_MakePoint(${dto.lng}, ${dto.lat}), 4326)::geography,
-          ${radiusMeters}
-        )
-        ${searchFilter}
-      ORDER BY distance_m ASC
-      LIMIT 100
+      SELECT * FROM (
+        SELECT
+          v.id,
+          v.name,
+          v.type,
+          v.badge,
+          v.quartier,
+          v."profilePhotoUrl" AS profile_photo_url,
+          v.description,
+          v."isOpen" AS is_open,
+          v.hours,
+          ST_Distance(
+            v.location,
+            ST_SetSRID(ST_MakePoint(${dto.lng}, ${dto.lat}), 4326)::geography
+          ) AS distance_m
+        FROM vendors v
+        WHERE v.status = ${VendorStatus.ACTIVE}::"VendorStatus"
+          AND v."isOpen" = true
+          AND ST_DWithin(
+            v.location,
+            ST_SetSRID(ST_MakePoint(${dto.lng}, ${dto.lat}), 4326)::geography,
+            ${radiusMeters}
+          )
+          ${searchFilter}
+      ) t
+      ${keysetFilter}
+      ORDER BY t.distance_m ASC, t.id ASC
+      LIMIT ${take}
     `;
 
-    const vendors: VendorCard[] = rows.map((row) => {
+    // Lookahead trim: if we got the extra row, drop it and mint a cursor from
+    // the last row we actually return.
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? encodeCursor({ d: lastRow.distance_m, id: lastRow.id }) : null;
+
+    const vendors: VendorCard[] = pageRows.map((row) => {
       const distanceKm = row.distance_m / 1000;
       const deliveryFeeXAF = this.computeFee(distanceKm);
       const etaMinutes = Math.round((distanceKm / MOTO_AVG_KMH) * 60 + DEFAULT_PREP_MINUTES);
@@ -129,7 +196,7 @@ export class BrowseService {
       };
     });
 
-    return { vendors };
+    return { vendors, nextCursor };
   }
 
   async getVendorPublic(vendorId: string): Promise<{
